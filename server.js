@@ -7,7 +7,7 @@
  * Data lives in a Turso (libSQL) database, reached over its HTTP API.
  *
  * Env vars:
- *   PORT               (default 3000)
+ *   SERVER_PORT or PORT (default 3000; SERVER_PORT is the host-assigned port, e.g. on Botkeep)
  *   TURSO_DATABASE_URL e.g. https://<db>-<org>.turso.io  (libsql:// also works)
  *   TURSO_AUTH_TOKEN   per-database auth token (secret — set on the host only)
  *   ADMIN_WHATSAPP     admin login (WhatsApp number)
@@ -18,7 +18,7 @@
 const http = require("http");
 const crypto = require("crypto");
 
-const PORT = parseInt(process.env.PORT || "3000", 10);
+const PORT = parseInt(process.env.SERVER_PORT || process.env.PORT || "3000", 10);
 const DB_URL = (process.env.TURSO_DATABASE_URL || "").replace(/^libsql:\/\//, "https://").replace(/\/$/, "");
 const DB_TOKEN = process.env.TURSO_AUTH_TOKEN || "";
 const ADMIN_WHATSAPP = normalizeWa(process.env.ADMIN_WHATSAPP || "");
@@ -585,6 +585,6 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => {
+server.listen(PORT, "0.0.0.0", () => {
   console.log("Kost Tracker listening on port " + PORT);
 });
