@@ -2,6 +2,9 @@
 -- The app applies this automatically on startup (idempotent migration in
 -- server.js: CREATE TABLE IF NOT EXISTS + PRAGMA-checked column additions),
 -- so a fresh database and the v1 database both converge to this shape.
+-- The migration also backfills: payments.due_date for legacy rows, and a
+-- default kost "Kost Utama" for any owner whose rooms predate kosts
+-- (rooms.kost_id IS NULL) — those rooms are assigned to the default kost.
 -- Originally applied to Turso database "fx-main" (org fx-studio) on
 -- 2026-12-05 (v1); v2 migration runs on first v2 boot.
 

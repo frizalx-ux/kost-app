@@ -348,6 +348,34 @@ async function migrate() {
         SET due_date = period || '-' || printf('%02d',
               (SELECT due_day FROM tenants WHERE tenants.id = payments.tenant_id))
       WHERE due_date IS NULL`);
+  await backfillDefaultKosts();
+}
+
+// Owners who already had rooms before kosts existed (kost_id IS NULL) get a
+// default kost named "Kost Utama" and their loose rooms are assigned to it,
+// so no room is ever left orphaned. Idempotent: once assigned, no room has a
+// NULL kost_id anymore; a pre-existing "Kost Utama" is reused, not duplicated.
+async function backfillDefaultKosts() {
+  const owners = await dbQuery(
+    "SELECT DISTINCT owner_id FROM rooms WHERE kost_id IS NULL");
+  for (const row of owners) {
+    const ownerId = row.owner_id;
+    const existing = await dbQuery(
+      "SELECT id FROM kosts WHERE owner_id = ? AND name = 'Kost Utama' ORDER BY id LIMIT 1",
+      [ownerId]);
+    let kostId;
+    if (existing.length) {
+      kostId = existing[0].id;
+    } else {
+      const ins = await dbExecute(
+        "INSERT INTO kosts (owner_id, name, city, address, color) VALUES (?, 'Kost Utama', '', '', ?)",
+        [ownerId, KOST_COLORS[0]]);
+      kostId = Number(ins.lastId);
+    }
+    await dbExecute(
+      "UPDATE rooms SET kost_id = ? WHERE owner_id = ? AND kost_id IS NULL",
+      [kostId, ownerId]);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,12 +1380,29 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-async function start() {
-  await migrate();
-  console.log("Schema migration OK. WhatsApp provider: " + (activeWaProvider() || "dry-run"));
+// Listen, retrying briefly on EADDRINUSE: during a host deploy handover the
+// previous instance may still hold the port for a few seconds (seen on
+// Altare during the v1 -> v2 swap, where the new instance exited with
+// EADDRINUSE). Any other listen error is fatal.
+function listenWithRetry(attemptsLeft) {
+  server.once("error", (err) => {
+    if (err.code === "EADDRINUSE" && attemptsLeft > 0) {
+      console.log("Port " + PORT + " busy (EADDRINUSE); retrying in 3s (" + attemptsLeft + " attempts left)");
+      setTimeout(() => listenWithRetry(attemptsLeft - 1), 3000);
+    } else {
+      console.error("Listen failed:", err);
+      process.exit(1);
+    }
+  });
   server.listen(PORT, "0.0.0.0", () => {
     console.log("Kost Tracker v2 listening on port " + PORT);
   });
+}
+
+async function start() {
+  await migrate();
+  console.log("Schema migration OK. WhatsApp provider: " + (activeWaProvider() || "dry-run"));
+  listenWithRetry(10);
   // Daily check: once at startup, then on an hourly tick (date-based and
   // deduped via notifications_log, so repeat runs never double-notify).
   runDailyChecks().catch((err) => console.error("[checks] startup run failed:", err));
@@ -1373,4 +1418,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { migrate, ensurePaymentsForPeriod, runDailyChecks, activeWaProvider, server };
+module.exports = { migrate, backfillDefaultKosts, ensurePaymentsForPeriod, runDailyChecks, activeWaProvider, server };

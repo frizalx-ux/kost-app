@@ -29,7 +29,9 @@ A web app for Indonesian kost (boarding-house) owners:
 The UI is server-rendered HTML in Bahasa Indonesia, mobile-first, with zero
 npm dependencies (Node built-ins only). Data lives in a Turso (libSQL)
 database, accessed over its HTTPS pipeline API. The schema migrates itself
-idempotently on startup (v1 databases are upgraded in place).
+idempotently on startup (v1 databases are upgraded in place; owners whose
+rooms predate kosts get a default "Kost Utama" and their rooms are moved
+into it, so nothing is ever orphaned).
 
 ## Run locally
 
