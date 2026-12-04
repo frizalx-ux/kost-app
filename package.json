@@ -1,0 +1,1 @@
+{"description":"Kost Tracker — room/tenant/payment tracker for Indonesian kost owners, with one-tap WhatsApp payment reminders.","engines":{"node":">=18"},"main":"server.js","name":"kost-app","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
