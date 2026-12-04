@@ -1,10 +1,18 @@
 #!/usr/bin/env node
 "use strict";
 /**
- * Kost Tracker — aplikasi web untuk pemilik kost (boarding house).
+ * Kost Tracker v2 — aplikasi web untuk pemilik kost (boarding house).
  *
  * Zero npm dependencies: only Node built-ins (http, crypto) + global fetch.
  * Data lives in a Turso (libSQL) database, reached over its HTTP API.
+ *
+ * v2 adds:
+ *   - Multi-kost per owner (one owner, many kost locations/cities)
+ *   - Automatic monthly payment generation (per tenant due_day)
+ *   - Automatic WhatsApp due-date notifications TO THE OWNER via WAHA or
+ *     Fonnte (env WA_PROVIDER; dry-run mode when no provider is configured:
+ *     messages are only logged)
+ *   - Owner-configurable reminder offset (H-3, H-1, H0, H+1, H+3, custom)
  *
  * Env vars:
  *   SERVER_PORT or PORT (default 3000; SERVER_PORT is the host-assigned port, e.g. on Botkeep)
@@ -13,6 +21,16 @@
  *   ADMIN_WHATSAPP     admin login (WhatsApp number)
  *   ADMIN_PASSWORD     admin password
  *   SESSION_SECRET     secret used to sign session cookies
+ *   WA_PROVIDER        (optional) WhatsApp gateway for automatic owner
+ *                      notifications: "waha" or "fonnte". Unset/other =
+ *                      dry-run mode (messages are only logged, not sent).
+ *   FONNTE_TOKEN       Fonnte device token (when WA_PROVIDER=fonnte).
+ *   WAHA_BASE_URL      WAHA server base URL (when WA_PROVIDER=waha),
+ *                      e.g. http://localhost:3000 on the WAHA host.
+ *   WAHA_API_KEY       WAHA API key (when WA_PROVIDER=waha).
+ *   WAHA_SESSION       (optional) WAHA session name, default "default".
+ *   CRON_SECRET        (optional) shared secret for POST /internal/run-checks.
+ *                      Unset = that endpoint does not exist (404).
  */
 
 const http = require("http");
@@ -24,12 +42,23 @@ const DB_TOKEN = process.env.TURSO_AUTH_TOKEN || "";
 const ADMIN_WHATSAPP = normalizeWa(process.env.ADMIN_WHATSAPP || "");
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+const WA_PROVIDER = (process.env.WA_PROVIDER || "").trim().toLowerCase();
+const FONNTE_TOKEN = process.env.FONNTE_TOKEN || "";
+const WAHA_BASE_URL = (process.env.WAHA_BASE_URL || "").replace(/\/$/, "");
+const WAHA_API_KEY = process.env.WAHA_API_KEY || "";
+const WAHA_SESSION = process.env.WAHA_SESSION || "default";
+const CRON_SECRET = process.env.CRON_SECRET || "";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly tick; the check itself is date-based + deduped
 
 if (!DB_URL || !DB_TOKEN) {
   console.error("TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be set");
   process.exit(1);
 }
+
+// Accent colors an owner can pick for a kost (validated server-side).
+const KOST_COLORS = ["#e07856", "#1d9d63", "#3e7cb1", "#e0a458", "#8e6cc8", "#d45d7a", "#3aa6a0", "#7a8b5a"];
+const OFFSET_PRESETS = [-3, -1, 0, 1, 3];
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -55,16 +84,76 @@ function rp(n) {
   return "Rp" + Number(n || 0).toLocaleString("id-ID");
 }
 
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+const MONTH_NAMES = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
+  "Agustus", "September", "Oktober", "November", "Desember"];
+
 function currentPeriod() {
   const d = new Date();
-  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1);
 }
 
 function periodLabel(period) {
-  const names = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
-    "Agustus", "September", "Oktober", "November", "Desember"];
   const [y, m] = period.split("-");
-  return names[parseInt(m, 10) - 1] + " " + y;
+  return MONTH_NAMES[parseInt(m, 10) - 1] + " " + y;
+}
+
+// Local calendar date of a Date object, as YYYY-MM-DD.
+function isoDate(d) {
+  return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate());
+}
+
+function todayISO() {
+  return isoDate(new Date());
+}
+
+// Add days to a YYYY-MM-DD string (UTC math, immune to local DST).
+function addDaysISO(iso, days) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d) + days * 86400000);
+  return t.getUTCFullYear() + "-" + pad2(t.getUTCMonth() + 1) + "-" + pad2(t.getUTCDate());
+}
+
+// Whole days from a to b (b - a), both YYYY-MM-DD.
+function diffDaysISO(a, b) {
+  const pa = a.split("-").map(Number);
+  const pb = b.split("-").map(Number);
+  return Math.round((Date.UTC(pb[0], pb[1] - 1, pb[2]) - Date.UTC(pa[0], pa[1] - 1, pa[2])) / 86400000);
+}
+
+// "2026-12-17" -> "17 Desember 2026"
+function dateLabel(iso) {
+  if (!iso) return "-";
+  const [y, m, d] = iso.split("-").map(Number);
+  return d + " " + MONTH_NAMES[m - 1] + " " + y;
+}
+
+// Human label for a reminder offset: -1 -> "H-1", 0 -> "H0", 1 -> "H+1"
+function offsetLabel(offset) {
+  if (offset === 0) return "H0";
+  return offset < 0 ? "H" + offset : "H+" + offset;
+}
+
+// Payment status presentation for one unpaid/paid row.
+function paymentBadge(payStatus, dueDate, today) {
+  if (payStatus === "paid") return { cls: "paid", label: "Lunas" };
+  if (!dueDate) return { cls: "unpaid", label: "Belum Bayar" };
+  const diff = diffDaysISO(today, dueDate);
+  if (diff < 0) return { cls: "overdue", label: "Telat " + Math.abs(diff) + " hari" };
+  if (diff === 0) return { cls: "duesoon", label: "Jatuh tempo hari ini" };
+  if (diff <= 3) return { cls: "duesoon", label: "Tempo " + diff + " hari lagi" };
+  return { cls: "pending", label: "Belum Bayar" };
+}
+
+function greeting() {
+  const h = new Date().getHours();
+  if (h < 11) return "Selamat pagi";
+  if (h < 15) return "Selamat siang";
+  if (h < 19) return "Selamat sore";
+  return "Selamat malam";
 }
 
 // ---------------------------------------------------------------------------
@@ -176,6 +265,243 @@ function sessionCookie(value) {
 }
 
 // ---------------------------------------------------------------------------
+// Schema migration — idempotent, runs on every startup.
+// Safe on a fresh database, on the v1 schema, and when run repeatedly.
+// ---------------------------------------------------------------------------
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS owners(
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     name TEXT NOT NULL,
+     whatsapp TEXT NOT NULL UNIQUE,
+     password_hash TEXT NOT NULL,
+     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+   )`,
+  `CREATE TABLE IF NOT EXISTS kosts(
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     owner_id INTEGER NOT NULL REFERENCES owners(id),
+     name TEXT NOT NULL,
+     city TEXT NOT NULL DEFAULT '',
+     address TEXT NOT NULL DEFAULT '',
+     color TEXT NOT NULL DEFAULT '#e07856',
+     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+   )`,
+  `CREATE TABLE IF NOT EXISTS rooms(
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     owner_id INTEGER NOT NULL REFERENCES owners(id),
+     name TEXT NOT NULL,
+     price INTEGER NOT NULL,
+     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+   )`,
+  `CREATE TABLE IF NOT EXISTS tenants(
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     owner_id INTEGER NOT NULL REFERENCES owners(id),
+     room_id INTEGER REFERENCES rooms(id),
+     name TEXT NOT NULL,
+     whatsapp TEXT NOT NULL,
+     due_day INTEGER NOT NULL,
+     active INTEGER NOT NULL DEFAULT 1,
+     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+   )`,
+  `CREATE TABLE IF NOT EXISTS payments(
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     owner_id INTEGER NOT NULL REFERENCES owners(id),
+     tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+     period TEXT NOT NULL,
+     amount INTEGER NOT NULL,
+     status TEXT NOT NULL DEFAULT 'unpaid',
+     paid_at TEXT,
+     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+     UNIQUE(tenant_id, period)
+   )`,
+  `CREATE TABLE IF NOT EXISTS notifications_log(
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     owner_id INTEGER NOT NULL REFERENCES owners(id),
+     payment_id INTEGER NOT NULL REFERENCES payments(id),
+     offset_days INTEGER NOT NULL,
+     status TEXT NOT NULL,
+     provider TEXT NOT NULL DEFAULT 'dry_run',
+     message TEXT NOT NULL,
+     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+     UNIQUE(payment_id, offset_days)
+   )`,
+];
+
+async function addColumnIfMissing(table, column, ddl) {
+  const cols = await dbQuery("PRAGMA table_info(" + table + ")");
+  if (!cols.some((c) => c.name === column)) {
+    await dbExecute("ALTER TABLE " + table + " ADD COLUMN " + ddl);
+  }
+}
+
+async function migrate() {
+  for (const sql of SCHEMA_STATEMENTS) await dbExecute(sql);
+  await addColumnIfMissing("rooms", "kost_id", "kost_id INTEGER REFERENCES kosts(id)");
+  await addColumnIfMissing("owners", "reminder_offset_days",
+    "reminder_offset_days INTEGER NOT NULL DEFAULT -1");
+  await addColumnIfMissing("payments", "due_date", "due_date TEXT");
+  await addColumnIfMissing("notifications_log", "provider",
+    "provider TEXT NOT NULL DEFAULT 'dry_run'");
+  // Backfill due_date for any legacy payment rows that predate the column.
+  await dbExecute(
+    `UPDATE payments
+        SET due_date = period || '-' || printf('%02d',
+              (SELECT due_day FROM tenants WHERE tenants.id = payments.tenant_id))
+      WHERE due_date IS NULL`);
+}
+
+// ---------------------------------------------------------------------------
+// Monthly payment generation
+// ---------------------------------------------------------------------------
+
+// Ensure a payment row exists for every active tenant (with a room) for the
+// given period "YYYY-MM". Amount snapshots the room's current monthly price;
+// due_date is the tenant's due_day within that period. Returns rows created.
+async function ensurePaymentsForPeriod(ownerId, period) {
+  const sql =
+    `INSERT OR IGNORE INTO payments (owner_id, tenant_id, period, amount, status, due_date)
+     SELECT t.owner_id, t.id, ?, r.price, 'unpaid', ? || '-' || printf('%02d', t.due_day)
+       FROM tenants t
+       JOIN rooms r ON r.id = t.room_id
+      WHERE t.active = 1` + (ownerId ? " AND t.owner_id = ?" : "");
+  const args = ownerId ? [period, period, ownerId] : [period, period];
+  const { affected } = await dbExecute(sql, args);
+  return affected;
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp gateway + daily due-date check
+//
+// Provider is selected by env WA_PROVIDER:
+//   "waha"   -> self-hosted WAHA server (WAHA_BASE_URL / WAHA_API_KEY)
+//   "fonnte" -> Fonnte cloud API (FONNTE_TOKEN)
+//   unset/other, or the chosen provider's credentials are incomplete,
+//   -> dry-run mode: messages are logged, never sent.
+// ---------------------------------------------------------------------------
+
+function activeWaProvider() {
+  if (WA_PROVIDER === "waha" && WAHA_BASE_URL && WAHA_API_KEY) return "waha";
+  if (WA_PROVIDER === "fonnte" && FONNTE_TOKEN) return "fonnte";
+  return null;
+}
+
+async function sendWhatsApp(provider, target, message) {
+  if (provider === "waha") {
+    const res = await fetch(WAHA_BASE_URL + "/api/sendText", {
+      method: "POST",
+      headers: {
+        "X-Api-Key": WAHA_API_KEY,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        session: WAHA_SESSION,
+        chatId: normalizeWa(target) + "@c.us",
+        text: message,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error("WAHA send failed: HTTP " + res.status + " " + JSON.stringify(data).slice(0, 200));
+    }
+    return data;
+  }
+  if (provider === "fonnte") {
+    const res = await fetch("https://api.fonnte.com/send", {
+      method: "POST",
+      headers: {
+        Authorization: FONNTE_TOKEN,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({ target: normalizeWa(target), message }).toString(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.status === false) {
+      throw new Error("Fonnte send failed: HTTP " + res.status + " " + JSON.stringify(data).slice(0, 200));
+    }
+    return data;
+  }
+  throw new Error("No WhatsApp provider configured");
+}
+
+function buildOwnerMessage(row) {
+  const offset = row.offset_days;
+  let timing;
+  if (offset < 0) timing = "akan jatuh tempo " + Math.abs(offset) + " hari lagi (" + offsetLabel(offset) + ")";
+  else if (offset === 0) timing = "jatuh tempo HARI INI (" + offsetLabel(offset) + ")";
+  else timing = "sudah lewat " + offset + " hari dari jatuh tempo (" + offsetLabel(offset) + ")";
+  return (
+    "Pengingat pembayaran kost\n" +
+    "Halo " + row.owner_name + ", penyewa " + row.tenant_name +
+    " (" + (row.kost_name || "Kost") + (row.room_name ? ", " + row.room_name : "") + ") " +
+    "belum membayar sewa sebesar " + rp(row.amount) + ".\n" +
+    "Jatuh tempo: " + dateLabel(row.due_date) + " — " + timing + ".\n" +
+    "— Kost Tracker"
+  );
+}
+
+// The daily check. `now` is injectable for testing.
+//   1. Generate any missing payments for the current month.
+//   2. Find unpaid payments where today == due_date + owner's reminder offset.
+//   3. Notify the OWNER on WhatsApp via the configured provider
+//      (or dry-run log when none is configured).
+//   4. Record every notification in notifications_log; the
+//      UNIQUE(payment_id, offset_days) guard means a payment is never
+//      notified twice for the same offset.
+async function runDailyChecks(now = new Date()) {
+  const today = isoDate(now);
+  const period = today.slice(0, 7);
+  const generated = await ensurePaymentsForPeriod(null, period);
+
+  const rows = await dbQuery(
+    `SELECT p.id AS payment_id, p.amount, p.due_date,
+            o.id AS owner_id, o.name AS owner_name, o.whatsapp AS owner_wa,
+            o.reminder_offset_days AS offset_days,
+            t.name AS tenant_name, r.name AS room_name, k.name AS kost_name
+       FROM payments p
+       JOIN owners o ON o.id = p.owner_id
+       JOIN tenants t ON t.id = p.tenant_id
+       LEFT JOIN rooms r ON r.id = t.room_id
+       LEFT JOIN kosts k ON k.id = r.kost_id
+      WHERE p.status = 'unpaid' AND p.due_date IS NOT NULL`);
+
+  let sent = 0, dryRun = 0, failed = 0;
+  for (const row of rows) {
+    if (addDaysISO(row.due_date, row.offset_days) !== today) continue;
+    const dup = await dbQuery(
+      "SELECT id FROM notifications_log WHERE payment_id = ? AND offset_days = ?",
+      [row.payment_id, row.offset_days]);
+    if (dup.length) continue;
+
+    const message = buildOwnerMessage(row);
+    const provider = activeWaProvider();
+    let status;
+    if (provider) {
+      try {
+        await sendWhatsApp(provider, row.owner_wa, message);
+        status = "sent";
+      } catch (err) {
+        console.error("[notify] " + provider + " send failed for payment " + row.payment_id + ": " + err.message);
+        status = "failed";
+      }
+    } else {
+      status = "dry_run";
+      console.log("[notify:dry-run] to owner " + row.owner_wa + ":\n" + message);
+    }
+    await dbExecute(
+      `INSERT OR IGNORE INTO notifications_log (owner_id, payment_id, offset_days, status, provider, message)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [row.owner_id, row.payment_id, row.offset_days, status,
+       provider || "dry_run", message]);
+    if (status === "sent") sent++;
+    else if (status === "dry_run") dryRun++;
+    else failed++;
+  }
+  const summary = { date: today, generated, sent, dryRun, failed };
+  console.log("[checks] " + JSON.stringify(summary));
+  return summary;
+}
+
+// ---------------------------------------------------------------------------
 // HTTP plumbing
 // ---------------------------------------------------------------------------
 
@@ -206,7 +532,7 @@ function layout(title, session, content) {
     <nav>
       ${session.role === "admin"
         ? `<a href="/admin">Admin</a>`
-        : `<a href="/">Dashboard</a><a href="/rooms">Kamar</a><a href="/tenants">Penyewa</a>`}
+        : `<a href="/">Dashboard</a><a href="/rooms">Kamar</a><a href="/tenants">Penyewa</a><a href="/payments">Pembayaran</a><a href="/settings">Pengaturan</a>`}
       <form method="post" action="/logout" class="inline"><button type="submit" class="linkbtn">Keluar (${esc(session.name)})</button></form>
     </nav>` : "";
   return `<!DOCTYPE html>
@@ -215,39 +541,96 @@ function layout(title, session, content) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)} — Kost Tracker</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap" rel="stylesheet">
 <style>
   * { box-sizing: border-box; }
-  body { font-family: system-ui, sans-serif; margin: 0; background: #f4f6f5; color: #1c2420; }
-  header { background: #128c4b; color: #fff; padding: 12px 16px; }
-  header h1 { font-size: 18px; margin: 0; }
-  nav { display: flex; gap: 14px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
-  nav a { color: #fff; text-decoration: none; font-weight: 600; font-size: 14px; }
-  .linkbtn { background: none; border: none; color: #fff; font-weight: 600; font-size: 14px; cursor: pointer; padding: 0; }
-  main { max-width: 720px; margin: 0 auto; padding: 16px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-bottom: 16px; }
-  .card { background: #fff; border-radius: 10px; padding: 12px; text-align: center; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
-  .card .num { font-size: 24px; font-weight: 700; }
-  .card .lbl { font-size: 12px; color: #5a6a61; }
-  .item { background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 10px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+  body { font-family: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+         margin: 0; background: #faf5ee; color: #2b2118; }
+  header { background: linear-gradient(120deg, #0d5c33, #178a50 60%, #e07856 130%); color: #fff;
+           padding: 16px 18px 14px; box-shadow: 0 2px 10px rgba(13,92,51,.25); }
+  header h1 { font-size: 20px; margin: 0; font-weight: 800; letter-spacing: .2px; }
+  header h1 .dot { color: #ffd9a0; }
+  nav { display: flex; gap: 6px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  nav a { color: #fff; text-decoration: none; font-weight: 600; font-size: 13.5px;
+          padding: 6px 11px; border-radius: 999px; background: rgba(255,255,255,.14); }
+  nav a:hover { background: rgba(255,255,255,.28); }
+  .linkbtn { background: rgba(255,255,255,.14); border: none; color: #fff; font-weight: 600;
+             font-size: 13.5px; cursor: pointer; padding: 6px 11px; border-radius: 999px; }
+  main { max-width: 860px; margin: 0 auto; padding: 20px 16px 40px; }
+  .greet { margin: 2px 0 4px; }
+  .greet h2 { font-size: 24px; margin: 0 0 2px; font-weight: 800; }
+  .greet .sub { color: #7a6a58; font-size: 14px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin: 16px 0 8px; }
+  .card { background: #fff; border-radius: 16px; padding: 16px 14px; box-shadow: 0 2px 8px rgba(90,60,20,.07);
+          border: 1px solid #f0e6d8; }
+  .card .num { font-size: 27px; font-weight: 800; line-height: 1.1; }
+  .card .lbl { font-size: 12.5px; color: #8a7a63; margin-top: 3px; font-weight: 600; }
+  .card.warn .num { color: #c0392b; }
+  .card.good .num { color: #178a50; }
+  .kostcard { display: block; background: #fff; border-radius: 16px; padding: 16px; margin-bottom: 12px;
+              box-shadow: 0 2px 8px rgba(90,60,20,.07); border: 1px solid #f0e6d8; border-left: 6px solid #ccc;
+              text-decoration: none; color: inherit; }
+  .kostcard:hover { box-shadow: 0 4px 16px rgba(90,60,20,.13); }
+  .kostcard .row { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+  .kostcard h3 { margin: 0; font-size: 18px; font-weight: 800; }
+  .citybadge { font-size: 11.5px; padding: 3px 10px; border-radius: 999px; font-weight: 700;
+               background: #fdf0e4; color: #b45a1b; white-space: nowrap; }
+  .koststats { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px; font-size: 13px; color: #6d5c47; }
+  .koststats b { color: #2b2118; }
+  .item { background: #fff; border-radius: 14px; padding: 13px 15px; margin-bottom: 10px;
+          box-shadow: 0 1px 4px rgba(90,60,20,.06); border: 1px solid #f0e6d8; }
   .item .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; font-weight: 700; }
-  .paid { background: #e2f4e8; color: #0d7038; }
-  .unpaid { background: #fde8e8; color: #a11; }
-  .btn { display: inline-block; background: #128c4b; color: #fff; border: none; border-radius: 8px;
-         padding: 8px 14px; font-size: 14px; font-weight: 600; text-decoration: none; cursor: pointer; }
-  .btn.secondary { background: #e8eeeb; color: #1c2420; }
+  .badge { font-size: 12px; padding: 3px 10px; border-radius: 999px; font-weight: 700; white-space: nowrap; }
+  .paid { background: #e0f5e8; color: #0d7038; }
+  .duesoon { background: #fdf0d0; color: #9a6a00; }
+  .overdue, .unpaid { background: #fde3e0; color: #b02a1e; }
+  .pending { background: #e8eef4; color: #40607e; }
+  .empty { background: #eceae6; color: #77705f; }
+  .roomgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  .roomtile { border-radius: 14px; padding: 14px; border: 1.5px solid #eee; background: #fff;
+              box-shadow: 0 1px 4px rgba(90,60,20,.05); }
+  .roomtile .rname { font-weight: 800; font-size: 15.5px; margin-bottom: 2px; }
+  .roomtile .rprice { font-size: 12.5px; color: #8a7a63; margin-bottom: 9px; }
+  .roomtile .rtenant { font-size: 13px; margin-top: 8px; }
+  .roomtile.st-paid { border-color: #9adbb6; background: #f2fbf5; }
+  .roomtile.st-duesoon { border-color: #f0d48a; background: #fffaf0; }
+  .roomtile.st-overdue { border-color: #f2a49c; background: #fff5f3; }
+  .roomtile.st-empty { border-color: #ddd8ce; background: #faf9f6; }
+  .roomtile.st-pending { border-color: #c3d3e2; background: #f6fafc; }
+  .btn { display: inline-block; background: #178a50; color: #fff; border: none; border-radius: 10px;
+         padding: 9px 15px; font-size: 14px; font-weight: 700; text-decoration: none; cursor: pointer;
+         font-family: inherit; }
+  .btn:hover { background: #12703f; }
+  .btn.secondary { background: #f0e9dd; color: #4a3a28; }
+  .btn.secondary:hover { background: #e4dac6; }
   .btn.wa { background: #25d366; color: #06330f; }
+  .btn.small { padding: 6px 11px; font-size: 13px; border-radius: 8px; }
   form.inline { display: inline; }
-  .formbox { background: #fff; border-radius: 10px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
-  label { display: block; font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
-  input, select { width: 100%; padding: 10px; border: 1px solid #c9d4cd; border-radius: 8px; font-size: 15px; }
-  .error { background: #fde8e8; color: #a11; padding: 10px; border-radius: 8px; margin-bottom: 12px; }
-  .muted { color: #5a6a61; font-size: 13px; }
-  h2 { font-size: 17px; margin: 18px 0 10px; }
+  .formbox { background: #fff; border-radius: 16px; padding: 18px; box-shadow: 0 2px 8px rgba(90,60,20,.07);
+             border: 1px solid #f0e6d8; }
+  label { display: block; font-size: 13px; font-weight: 700; margin: 12px 0 5px; color: #4a3a28; }
+  input, select, textarea { width: 100%; padding: 10px 12px; border: 1.5px solid #ddd2bf; border-radius: 10px;
+                            font-size: 15px; font-family: inherit; background: #fffdf9; }
+  input:focus, select:focus { outline: 2px solid #178a50; border-color: #178a50; }
+  .error { background: #fde3e0; color: #b02a1e; padding: 11px; border-radius: 10px; margin-bottom: 12px; font-size: 14px; }
+  .okbox { background: #e0f5e8; color: #0d7038; padding: 11px; border-radius: 10px; margin-bottom: 12px; font-size: 14px; }
+  .muted { color: #8a7a63; font-size: 13px; }
+  h2 { font-size: 18px; margin: 24px 0 12px; font-weight: 800; }
+  h2:first-child { margin-top: 0; }
+  .swatches { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+  .swatches label { margin: 0; cursor: pointer; }
+  .swatches input { position: absolute; opacity: 0; width: auto; }
+  .swatch { display: inline-block; width: 34px; height: 34px; border-radius: 50%; border: 3px solid transparent; }
+  .swatches input:checked + .swatch { border-color: #2b2118; }
+  .radios label { display: flex; gap: 8px; align-items: center; font-weight: 600; margin: 7px 0; cursor: pointer; }
+  .radios input { width: auto; }
+  .logmsg { white-space: pre-wrap; font-size: 13px; color: #57493a; margin-top: 6px; }
+  .backlink { font-size: 13.5px; font-weight: 700; color: #178a50; text-decoration: none; }
 </style>
 </head>
 <body>
-<header><h1>Kost Tracker</h1>${nav}</header>
+<header><h1>Kost<span class="dot">•</span>Tracker</h1>${nav}</header>
 <main>${content}</main>
 </body>
 </html>`;
@@ -259,96 +642,282 @@ function layout(title, session, content) {
 
 function loginPage(error) {
   return layout("Masuk", null, `
-    <div class="formbox">
-      <h2>Masuk</h2>
+    <div class="formbox" style="max-width:420px; margin:24px auto;">
+      <h2 style="margin-top:0;">Selamat datang kembali</h2>
+      <p class="muted" style="margin-top:-6px;">Masuk untuk mengelola kost Anda.</p>
       ${error ? `<div class="error">${esc(error)}</div>` : ""}
       <form method="post" action="/login">
         <label>Nomor WhatsApp</label>
         <input name="whatsapp" type="tel" inputmode="tel" placeholder="08xxxxxxxxxx" required>
         <label>Kata Sandi</label>
         <input name="password" type="password" required>
-        <p><button class="btn" type="submit">Masuk</button></p>
+        <p><button class="btn" type="submit" style="width:100%;">Masuk</button></p>
       </form>
     </div>`);
+}
+
+// Shared: unpaid-payment action buttons (WhatsApp reminder to tenant + mark paid).
+function unpaidActions(t, period) {
+  const msg =
+    `Halo ${t.tenant_name}, semoga sehat selalu. ` +
+    `Ini pengingat pembayaran kost ${t.kost_name ? t.kost_name + " " : ""}${t.room_name || ""} ` +
+    `untuk periode ${periodLabel(period)} sebesar ${rp(t.amount)}. ` +
+    `Jatuh tempo tanggal ${t.due_date ? t.due_date.split("-")[2].replace(/^0/, "") : t.due_day} (${dateLabel(t.due_date)}). Terima kasih.`;
+  const waLink = "https://wa.me/" + normalizeWa(t.tenant_wa) + "?text=" + encodeURIComponent(msg);
+  return `
+    <a class="btn wa small" href="${esc(waLink)}" target="_blank" rel="noopener">Ingatkan via WhatsApp</a>
+    <form method="post" action="/payments/mark" class="inline">
+      <input type="hidden" name="tenant_id" value="${t.tenant_id}">
+      <input type="hidden" name="period" value="${esc(period)}">
+      <button class="btn secondary small" type="submit">Tandai Lunas</button>
+    </form>`;
 }
 
 async function dashboardPage(session) {
   const ownerId = session.uid;
   const period = currentPeriod();
+  const today = todayISO();
+  await ensurePaymentsForPeriod(ownerId, period);
+
+  const [kostCount] = await dbQuery("SELECT COUNT(*) AS c FROM kosts WHERE owner_id = ?", [ownerId]);
   const [roomCount] = await dbQuery("SELECT COUNT(*) AS c FROM rooms WHERE owner_id = ?", [ownerId]);
   const [occ] = await dbQuery(
     "SELECT COUNT(DISTINCT room_id) AS c FROM tenants WHERE owner_id = ? AND active = 1 AND room_id IS NOT NULL",
     [ownerId]);
-  const tenants = await dbQuery(
-    `SELECT t.id, t.name, t.whatsapp, t.due_day,
-            r.name AS room_name, r.price AS price, p.status AS pay_status
-       FROM tenants t
-       LEFT JOIN rooms r ON r.id = t.room_id
-       LEFT JOIN payments p ON p.tenant_id = t.id AND p.period = ?
-      WHERE t.owner_id = ? AND t.active = 1
-      ORDER BY t.name`, [period, ownerId]);
-  const paidCount = tenants.filter((t) => t.pay_status === "paid").length;
-  const unpaidCount = tenants.length - paidCount;
+  const [collected] = await dbQuery(
+    "SELECT COALESCE(SUM(amount), 0) AS s FROM payments WHERE owner_id = ? AND period = ? AND status = 'paid'",
+    [ownerId, period]);
+  const [overdue] = await dbQuery(
+    "SELECT COUNT(*) AS c FROM payments WHERE owner_id = ? AND status = 'unpaid' AND due_date < ?",
+    [ownerId, today]);
+  const occupancy = roomCount.c ? Math.round((occ.c / roomCount.c) * 100) : 0;
 
-  const items = tenants.map((t) => {
-    const isPaid = t.pay_status === "paid";
-    let actions = "";
-    if (!isPaid) {
-      const msg =
-        `Halo ${t.name}, semoga sehat selalu. ` +
-        `Ini pengingat pembayaran kost ${t.room_name || ""} untuk periode ${periodLabel(period)} ` +
-        `sebesar ${rp(t.price)}. Jatuh tempo setiap tanggal ${t.due_day}. Terima kasih.`;
-      const waLink = "https://wa.me/" + normalizeWa(t.whatsapp) + "?text=" + encodeURIComponent(msg);
-      actions = `
-        <a class="btn wa" href="${esc(waLink)}" target="_blank" rel="noopener">Ingatkan via WhatsApp</a>
-        <form method="post" action="/payments/mark" class="inline">
-          <input type="hidden" name="tenant_id" value="${t.id}">
-          <button class="btn secondary" type="submit">Tandai Lunas</button>
-        </form>`;
-    }
+  const kosts = await dbQuery(
+    `SELECT k.*,
+            (SELECT COUNT(*) FROM rooms r WHERE r.kost_id = k.id) AS room_count,
+            (SELECT COUNT(*) FROM rooms r WHERE r.kost_id = k.id
+               AND EXISTS (SELECT 1 FROM tenants t WHERE t.room_id = r.id AND t.active = 1)) AS occupied_count,
+            (SELECT COALESCE(SUM(p.amount), 0) FROM payments p
+               JOIN tenants t ON t.id = p.tenant_id JOIN rooms r ON r.id = t.room_id
+              WHERE r.kost_id = k.id AND p.period = ? AND p.status = 'paid') AS collected,
+            (SELECT COUNT(*) FROM payments p
+               JOIN tenants t ON t.id = p.tenant_id JOIN rooms r ON r.id = t.room_id
+              WHERE r.kost_id = k.id AND p.status = 'unpaid' AND p.due_date < ?) AS overdue_count
+       FROM kosts k WHERE k.owner_id = ? ORDER BY k.created_at`, [period, today, ownerId]);
+
+  const kostCards = kosts.map((k) => `
+    <a class="kostcard" href="/kost/${k.id}" style="border-left-color:${esc(k.color)}">
+      <div class="row">
+        <h3>${esc(k.name)}</h3>
+        ${k.city ? `<span class="citybadge">${esc(k.city)}</span>` : ""}
+      </div>
+      ${k.address ? `<div class="muted" style="margin-top:2px;">${esc(k.address)}</div>` : ""}
+      <div class="koststats">
+        <span><b>${k.room_count}</b> kamar</span>
+        <span><b>${k.occupied_count}</b> terisi</span>
+        <span><b>${rp(k.collected)}</b> terkumpul bulan ini</span>
+        ${k.overdue_count ? `<span style="color:#b02a1e;"><b>${k.overdue_count}</b> telat bayar</span>` : ""}
+      </div>
+    </a>`).join("");
+
+  const attention = await dbQuery(
+    `SELECT p.amount, p.due_date, p.status AS pay_status, p.period,
+            t.id AS tenant_id, t.name AS tenant_name, t.whatsapp AS tenant_wa, t.due_day,
+            r.name AS room_name, k.name AS kost_name
+       FROM payments p
+       JOIN tenants t ON t.id = p.tenant_id
+       LEFT JOIN rooms r ON r.id = t.room_id
+       LEFT JOIN kosts k ON k.id = r.kost_id
+      WHERE p.owner_id = ? AND p.status = 'unpaid'
+      ORDER BY p.due_date ASC LIMIT 20`, [ownerId]);
+  const attentionItems = attention.map((t) => {
+    const b = paymentBadge(t.pay_status, t.due_date, today);
     return `
     <div class="item">
       <div class="row">
         <div>
-          <strong>${esc(t.name)}</strong><br>
-          <span class="muted">${esc(t.room_name || "Tanpa kamar")} • ${rp(t.price)} • tempo tgl ${t.due_day}</span>
+          <strong>${esc(t.tenant_name)}</strong><br>
+          <span class="muted">${esc(t.kost_name || "Tanpa kost")} • ${esc(t.room_name || "Tanpa kamar")} • ${rp(t.amount)} • tempo ${dateLabel(t.due_date)}</span>
         </div>
-        <span class="badge ${isPaid ? "paid" : "unpaid"}">${isPaid ? "Lunas" : "Belum Bayar"}</span>
+        <span class="badge ${b.cls}">${b.label}</span>
       </div>
-      ${actions ? `<div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">${actions}</div>` : ""}
+      <div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">${unpaidActions(t, t.period)}</div>
     </div>`;
   }).join("");
 
+  const swatches = KOST_COLORS.map((c, i) => `
+    <label><input type="radio" name="color" value="${c}" ${i === 0 ? "checked" : ""}><span class="swatch" style="background:${c}"></span></label>`).join("");
+
+  const now = new Date();
+  const dateLine = now.getDate() + " " + MONTH_NAMES[now.getMonth()] + " " + now.getFullYear();
+
   return layout("Dashboard", session, `
-    <h2>Ringkasan — ${esc(periodLabel(period))}</h2>
-    <div class="cards">
-      <div class="card"><div class="num">${roomCount.c}</div><div class="lbl">Total Kamar</div></div>
-      <div class="card"><div class="num">${occ.c}</div><div class="lbl">Terisi</div></div>
-      <div class="card"><div class="num">${roomCount.c - occ.c}</div><div class="lbl">Kosong</div></div>
-      <div class="card"><div class="num">${paidCount}</div><div class="lbl">Sudah Bayar</div></div>
-      <div class="card"><div class="num">${unpaidCount}</div><div class="lbl">Belum Bayar</div></div>
+    <div class="greet">
+      <h2>${greeting()}, ${esc(session.name)}!</h2>
+      <div class="sub">${dateLine} • Ringkasan semua kost Anda — ${esc(periodLabel(period))}</div>
     </div>
-    <h2>Penyewa Aktif</h2>
-    ${items || `<p class="muted">Belum ada penyewa. Tambahkan di menu Penyewa.</p>`}`);
+    <div class="cards">
+      <div class="card"><div class="num">${kostCount.c}</div><div class="lbl">Total Kost</div></div>
+      <div class="card"><div class="num">${roomCount.c}</div><div class="lbl">Total Kamar</div></div>
+      <div class="card"><div class="num">${occupancy}%</div><div class="lbl">Okupansi</div></div>
+      <div class="card good"><div class="num">${rp(collected.s)}</div><div class="lbl">Terkumpul Bulan Ini</div></div>
+      <div class="card ${overdue.c ? "warn" : ""}"><div class="num">${overdue.c}</div><div class="lbl">Telat Bayar</div></div>
+    </div>
+    <h2>Kost Saya</h2>
+    ${kostCards || `<p class="muted">Belum ada kost. Tambahkan kost pertama Anda di bawah ini — Anda bisa punya beberapa kost di kota berbeda.</p>`}
+    <div class="formbox">
+      <form method="post" action="/kosts">
+        <label>Nama Kost</label>
+        <input name="name" required placeholder="cth: Kost Melati">
+        <label>Kota</label>
+        <input name="city" placeholder="cth: Jakarta">
+        <label>Alamat</label>
+        <input name="address" placeholder="cth: Jl. Margonda Raya No. 12, Depok">
+        <label>Warna Aksen</label>
+        <div class="swatches">${swatches}</div>
+        <p><button class="btn" type="submit">Tambah Kost</button></p>
+      </form>
+    </div>
+    <h2>Perlu Perhatian — Belum Bayar</h2>
+    ${attentionItems || `<p class="muted">Semua penyewa sudah membayar. Kerja bagus!</p>`}`);
+}
+
+async function kostPage(session, kostId) {
+  const ownerId = session.uid;
+  const period = currentPeriod();
+  const today = todayISO();
+  const rows = await dbQuery("SELECT * FROM kosts WHERE id = ? AND owner_id = ?", [kostId, ownerId]);
+  if (!rows.length) return null;
+  const kost = rows[0];
+  await ensurePaymentsForPeriod(ownerId, period);
+
+  const rooms = await dbQuery(
+    `SELECT r.id, r.name, r.price,
+            t.id AS tenant_id, t.name AS tenant_name, t.whatsapp AS tenant_wa, t.due_day,
+            p.status AS pay_status, p.due_date, p.amount
+       FROM rooms r
+       LEFT JOIN tenants t ON t.room_id = r.id AND t.active = 1
+       LEFT JOIN payments p ON p.tenant_id = t.id AND p.period = ?
+      WHERE r.kost_id = ? AND r.owner_id = ?
+      ORDER BY r.name`, [period, kostId, ownerId]);
+
+  const tiles = rooms.map((r) => {
+    if (!r.tenant_id) {
+      return `<div class="roomtile st-empty">
+        <div class="rname">${esc(r.name)}</div><div class="rprice">${rp(r.price)} / bulan</div>
+        <span class="badge empty">Kosong</span></div>`;
+    }
+    const b = paymentBadge(r.pay_status, r.due_date, today);
+    const stCls = b.cls === "paid" ? "st-paid" : b.cls === "duesoon" ? "st-duesoon"
+      : b.cls === "overdue" ? "st-overdue" : "st-pending";
+    const actions = r.pay_status === "paid" ? "" : `
+      <div style="margin-top:9px; display:flex; gap:6px; flex-wrap:wrap;">
+        ${unpaidActions({ tenant_id: r.tenant_id, tenant_name: r.tenant_name, tenant_wa: r.tenant_wa,
+          room_name: r.name, kost_name: kost.name, amount: r.amount != null ? r.amount : r.price,
+          due_date: r.due_date, due_day: r.due_day }, period)}
+      </div>`;
+    return `<div class="roomtile ${stCls}">
+      <div class="rname">${esc(r.name)}</div><div class="rprice">${rp(r.price)} / bulan</div>
+      <span class="badge ${b.cls}">${b.label}</span>
+      <div class="rtenant">${esc(r.tenant_name)}<br><span class="muted">tempo tgl ${r.due_day}</span></div>
+      ${actions}</div>`;
+  }).join("");
+
+  const roomOptions = rooms.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join("");
+  const occupied = rooms.filter((r) => r.tenant_id).length;
+  const collectedHere = rooms.reduce((s, r) => s + (r.pay_status === "paid" ? (r.amount || 0) : 0), 0);
+
+  return layout(kost.name, session, `
+    <p><a class="backlink" href="/">← Kembali ke Dashboard</a></p>
+    <div class="greet">
+      <h2><span style="display:inline-block; width:14px; height:14px; border-radius:50%; background:${esc(kost.color)}; margin-right:7px;"></span>${esc(kost.name)} ${kost.city ? `<span class="citybadge">${esc(kost.city)}</span>` : ""}</h2>
+      ${kost.address ? `<div class="sub">${esc(kost.address)}</div>` : ""}
+    </div>
+    <div class="cards">
+      <div class="card"><div class="num">${rooms.length}</div><div class="lbl">Kamar</div></div>
+      <div class="card"><div class="num">${occupied}</div><div class="lbl">Terisi</div></div>
+      <div class="card"><div class="num">${rooms.length - occupied}</div><div class="lbl">Kosong</div></div>
+      <div class="card good"><div class="num">${rp(collectedHere)}</div><div class="lbl">Terkumpul — ${esc(periodLabel(period))}</div></div>
+    </div>
+    <h2>Peta Kamar</h2>
+    <div class="roomgrid">${tiles || `<p class="muted">Belum ada kamar di kost ini.</p>`}</div>
+    <h2>Tambah Kamar di ${esc(kost.name)}</h2>
+    <div class="formbox">
+      <form method="post" action="/rooms">
+        <input type="hidden" name="kost_id" value="${kost.id}">
+        <label>Nama / Nomor Kamar</label>
+        <input name="name" required placeholder="cth: Kamar 1">
+        <label>Harga per Bulan (Rp)</label>
+        <input name="price" type="number" min="0" step="1000" required placeholder="750000">
+        <p><button class="btn" type="submit">Tambah Kamar</button></p>
+      </form>
+    </div>
+    <h2>Tambah Penyewa di ${esc(kost.name)}</h2>
+    <div class="formbox">
+      <form method="post" action="/tenants">
+        <label>Nama Penyewa</label>
+        <input name="name" required>
+        <label>Nomor WhatsApp</label>
+        <input name="whatsapp" type="tel" inputmode="tel" placeholder="08xxxxxxxxxx" required>
+        <label>Kamar</label>
+        <select name="room_id"><option value="">— Tanpa kamar —</option>${roomOptions}</select>
+        <label>Tanggal Jatuh Tempo (1–28)</label>
+        <input name="due_day" type="number" min="1" max="28" value="1" required>
+        <p><button class="btn" type="submit">Tambah Penyewa</button></p>
+      </form>
+    </div>`);
 }
 
 async function roomsPage(session) {
   const ownerId = session.uid;
+  const period = currentPeriod();
+  const today = todayISO();
+  await ensurePaymentsForPeriod(ownerId, period);
+  const kosts = await dbQuery("SELECT id, name, city, color FROM kosts WHERE owner_id = ? ORDER BY created_at", [ownerId]);
   const rooms = await dbQuery(
-    `SELECT r.id, r.name, r.price,
-            (SELECT t.name FROM tenants t WHERE t.room_id = r.id AND t.active = 1 LIMIT 1) AS tenant_name
-       FROM rooms r WHERE r.owner_id = ? ORDER BY r.name`, [ownerId]);
-  const items = rooms.map((r) => `
-    <div class="item"><div class="row">
-      <div><strong>${esc(r.name)}</strong><br><span class="muted">${rp(r.price)} / bulan</span></div>
-      <span class="badge ${r.tenant_name ? "paid" : "unpaid"}">${r.tenant_name ? "Terisi: " + esc(r.tenant_name) : "Kosong"}</span>
-    </div></div>`).join("");
+    `SELECT r.id, r.name, r.price, r.kost_id,
+            t.id AS tenant_id, t.name AS tenant_name, t.due_day,
+            p.status AS pay_status, p.due_date
+       FROM rooms r
+       LEFT JOIN tenants t ON t.room_id = r.id AND t.active = 1
+       LEFT JOIN payments p ON p.tenant_id = t.id AND p.period = ?
+      WHERE r.owner_id = ? ORDER BY r.name`, [period, ownerId]);
+
+  function tile(r) {
+    if (!r.tenant_id) {
+      return `<div class="roomtile st-empty">
+        <div class="rname">${esc(r.name)}</div><div class="rprice">${rp(r.price)} / bulan</div>
+        <span class="badge empty">Kosong</span></div>`;
+    }
+    const b = paymentBadge(r.pay_status, r.due_date, today);
+    const stCls = b.cls === "paid" ? "st-paid" : b.cls === "duesoon" ? "st-duesoon"
+      : b.cls === "overdue" ? "st-overdue" : "st-pending";
+    return `<div class="roomtile ${stCls}">
+      <div class="rname">${esc(r.name)}</div><div class="rprice">${rp(r.price)} / bulan</div>
+      <span class="badge ${b.cls}">${b.label}</span>
+      <div class="rtenant">${esc(r.tenant_name)}<br><span class="muted">tempo tgl ${r.due_day}</span></div></div>`;
+  }
+
+  let sections = "";
+  for (const k of kosts) {
+    const kr = rooms.filter((r) => r.kost_id === k.id);
+    sections += `<h2><span style="display:inline-block; width:12px; height:12px; border-radius:50%; background:${esc(k.color)}; margin-right:6px;"></span>${esc(k.name)}${k.city ? ` <span class="citybadge">${esc(k.city)}</span>` : ""}</h2>
+      <div class="roomgrid">${kr.map(tile).join("") || `<p class="muted">Belum ada kamar.</p>`}</div>`;
+  }
+  const orphans = rooms.filter((r) => !r.kost_id);
+  if (orphans.length) {
+    sections += `<h2>Tanpa Kost</h2><div class="roomgrid">${orphans.map(tile).join("")}</div>`;
+  }
+  const kostOptions = kosts.map((k) => `<option value="${k.id}">${esc(k.name)}${k.city ? " — " + esc(k.city) : ""}</option>`).join("");
+
   return layout("Kamar", session, `
-    <h2>Daftar Kamar</h2>
-    ${items || `<p class="muted">Belum ada kamar.</p>`}
+    <h2>Semua Kamar</h2>
+    ${sections || `<p class="muted">Belum ada kamar. Buat kost dulu di Dashboard, lalu tambahkan kamar.</p>`}
     <h2>Tambah Kamar</h2>
     <div class="formbox">
       <form method="post" action="/rooms">
+        <label>Kost</label>
+        <select name="kost_id"><option value="">— Tanpa kost —</option>${kostOptions}</select>
         <label>Nama / Nomor Kamar</label>
         <input name="name" required placeholder="cth: Kamar 1">
         <label>Harga per Bulan (Rp)</label>
@@ -360,23 +929,41 @@ async function roomsPage(session) {
 
 async function tenantsPage(session) {
   const ownerId = session.uid;
-  const rooms = await dbQuery("SELECT id, name FROM rooms WHERE owner_id = ? ORDER BY name", [ownerId]);
+  const kosts = await dbQuery("SELECT id, name, city FROM kosts WHERE owner_id = ? ORDER BY created_at", [ownerId]);
+  const rooms = await dbQuery(
+    "SELECT id, name, kost_id FROM rooms WHERE owner_id = ? ORDER BY name", [ownerId]);
   const tenants = await dbQuery(
-    `SELECT t.id, t.name, t.whatsapp, t.due_day, t.active, r.name AS room_name
-       FROM tenants t LEFT JOIN rooms r ON r.id = t.room_id
+    `SELECT t.id, t.name, t.whatsapp, t.due_day, t.active, r.name AS room_name, k.name AS kost_name
+       FROM tenants t
+       LEFT JOIN rooms r ON r.id = t.room_id
+       LEFT JOIN kosts k ON k.id = r.kost_id
       WHERE t.owner_id = ? ORDER BY t.active DESC, t.name`, [ownerId]);
   const items = tenants.map((t) => `
     <div class="item"><div class="row">
       <div><strong>${esc(t.name)}</strong><br>
-      <span class="muted">${esc(t.room_name || "Tanpa kamar")} • WA ${esc(t.whatsapp)} • tempo tgl ${t.due_day}</span></div>
+      <span class="muted">${esc(t.kost_name || "Tanpa kost")} • ${esc(t.room_name || "Tanpa kamar")} • WA ${esc(t.whatsapp)} • tempo tgl ${t.due_day}</span></div>
       ${t.active
         ? `<form method="post" action="/tenants/deactivate" class="inline">
              <input type="hidden" name="tenant_id" value="${t.id}">
-             <button class="btn secondary" type="submit">Nonaktifkan</button>
+             <button class="btn secondary small" type="submit">Nonaktifkan</button>
            </form>`
         : `<span class="badge unpaid">Nonaktif</span>`}
     </div></div>`).join("");
-  const options = rooms.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join("");
+
+  let options = "";
+  for (const k of kosts) {
+    const kr = rooms.filter((r) => r.kost_id === k.id);
+    if (kr.length) {
+      options += `<optgroup label="${esc(k.name)}${k.city ? " — " + esc(k.city) : ""}">` +
+        kr.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join("") + `</optgroup>`;
+    }
+  }
+  const orphans = rooms.filter((r) => !r.kost_id);
+  if (orphans.length) {
+    options += `<optgroup label="Tanpa kost">` +
+      orphans.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join("") + `</optgroup>`;
+  }
+
   return layout("Penyewa", session, `
     <h2>Daftar Penyewa</h2>
     ${items || `<p class="muted">Belum ada penyewa.</p>`}
@@ -396,20 +983,118 @@ async function tenantsPage(session) {
     </div>`);
 }
 
+async function paymentsPage(session) {
+  const ownerId = session.uid;
+  const period = currentPeriod();
+  const today = todayISO();
+  await ensurePaymentsForPeriod(ownerId, period);
+  const rows = await dbQuery(
+    `SELECT p.id, p.period, p.amount, p.status AS pay_status, p.due_date, p.paid_at,
+            t.id AS tenant_id, t.name AS tenant_name, t.whatsapp AS tenant_wa, t.due_day,
+            r.name AS room_name, k.name AS kost_name
+       FROM payments p
+       JOIN tenants t ON t.id = p.tenant_id
+       LEFT JOIN rooms r ON r.id = t.room_id
+       LEFT JOIN kosts k ON k.id = r.kost_id
+      WHERE p.owner_id = ?
+      ORDER BY p.period DESC, p.due_date ASC, t.name`, [ownerId]);
+
+  let html = "";
+  let lastPeriod = null;
+  for (const p of rows) {
+    if (p.period !== lastPeriod) {
+      lastPeriod = p.period;
+      html += `<h2>${esc(periodLabel(p.period))}</h2>`;
+    }
+    const b = paymentBadge(p.pay_status, p.due_date, today);
+    const actions = p.pay_status === "paid"
+      ? `<span class="muted">Dibayar ${p.paid_at ? esc(String(p.paid_at).slice(0, 10)) : ""}</span>`
+      : `<div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">${unpaidActions(p, p.period)}</div>`;
+    html += `
+    <div class="item">
+      <div class="row">
+        <div>
+          <strong>${esc(p.tenant_name)}</strong><br>
+          <span class="muted">${esc(p.kost_name || "Tanpa kost")} • ${esc(p.room_name || "Tanpa kamar")} • ${rp(p.amount)} • tempo ${dateLabel(p.due_date)}</span>
+        </div>
+        <span class="badge ${b.cls}">${b.label}</span>
+      </div>
+      ${actions}
+    </div>`;
+  }
+  return layout("Pembayaran", session, `
+    <h2>Riwayat Pembayaran</h2>
+    ${html || `<p class="muted">Belum ada data pembayaran. Tagihan bulan ini dibuat otomatis untuk setiap penyewa aktif yang punya kamar.</p>`}`);
+}
+
+async function settingsPage(session, message) {
+  const ownerId = session.uid;
+  const [owner] = await dbQuery(
+    "SELECT name, whatsapp, reminder_offset_days FROM owners WHERE id = ?", [ownerId]);
+  const offset = owner ? owner.reminder_offset_days : -1;
+  const provider = activeWaProvider();
+  const providerNote = provider
+    ? `<div class="okbox">Notifikasi WhatsApp otomatis: <b>AKTIF</b> via ${provider === "waha" ? "WAHA" : "Fonnte"}. Pesan pengingat akan dikirim ke nomor WhatsApp Anda (${esc(owner ? owner.whatsapp : "")}) sesuai pengaturan di bawah.</div>`
+    : `<div class="error" style="background:#fdf0d0; color:#9a6a00;">Notifikasi WhatsApp otomatis: <b>mode kering (dry-run)</b>. Pesan pengingat hanya dicatat di log, belum terkirim, karena gateway WhatsApp belum diatur oleh admin. Pengaturan tempo di bawah tetap disimpan dan akan langsung berlaku saat gateway aktif.</div>`;
+
+  const presetRadios = OFFSET_PRESETS.map((p) => `
+    <label><input type="radio" name="preset" value="${p}" ${offset === p ? "checked" : ""}> ${offsetLabel(p)} — ${p < 0 ? Math.abs(p) + " hari sebelum jatuh tempo" : p === 0 ? "tepat di hari jatuh tempo" : p + " hari setelah jatuh tempo"}</label>`).join("");
+  const isCustom = !OFFSET_PRESETS.includes(offset);
+
+  const logs = await dbQuery(
+    `SELECT n.created_at, n.status, n.provider, n.offset_days, n.message, t.name AS tenant_name
+       FROM notifications_log n
+       JOIN payments p ON p.id = n.payment_id
+       JOIN tenants t ON t.id = p.tenant_id
+      WHERE n.owner_id = ? ORDER BY n.id DESC LIMIT 10`, [ownerId]);
+  const logItems = logs.map((l) => `
+    <div class="item">
+      <div class="row">
+        <div><strong>${esc(l.tenant_name)}</strong> <span class="muted">• ${esc(String(l.created_at).slice(0, 16))} • pengingat ${offsetLabel(l.offset_days)}</span></div>
+        <span class="badge ${l.status === "sent" ? "paid" : l.status === "failed" ? "overdue" : "pending"}">${l.status === "sent" ? "Terkirim" : l.status === "failed" ? "Gagal" : "Dry-run"} • ${esc(l.provider)}</span>
+      </div>
+      <div class="logmsg">${esc(l.message)}</div>
+    </div>`).join("");
+
+  return layout("Pengaturan", session, `
+    <h2>Pengaturan Pengingat Otomatis</h2>
+    ${message ? `<div class="okbox">${esc(message)}</div>` : ""}
+    ${providerNote}
+    <div class="formbox">
+      <form method="post" action="/settings">
+        <label>Kapan saya diingatkan soal penyewa yang belum bayar?</label>
+        <div class="radios">
+          ${presetRadios}
+          <label><input type="radio" name="preset" value="custom" ${isCustom ? "checked" : ""}> Lainnya (isi angka hari di bawah)</label>
+        </div>
+        <label>Angka hari khusus (negatif = sebelum tempo, mis. -5 atau 2)</label>
+        <input name="custom_offset" type="number" min="-30" max="30" value="${isCustom ? offset : ""}" placeholder="cth: -5">
+        <p><button class="btn" type="submit">Simpan Pengaturan</button></p>
+      </form>
+      <p class="muted">Saat ini: Anda diingatkan pada <b>${offsetLabel(offset)}</b> dari tanggal jatuh tempo setiap penyewa. Tagihan setiap bulan dibuat otomatis oleh sistem.</p>
+    </div>
+    <h2>Log Notifikasi Terakhir</h2>
+    ${logItems || `<p class="muted">Belum ada notifikasi tercatat.</p>`}`);
+}
+
 async function adminPage(session, message) {
   const owners = await dbQuery(
-    `SELECT o.id, o.name, o.whatsapp, o.created_at,
+    `SELECT o.id, o.name, o.whatsapp, o.created_at, o.reminder_offset_days,
+            (SELECT COUNT(*) FROM kosts k WHERE k.owner_id = o.id) AS kost_count,
             (SELECT COUNT(*) FROM rooms r WHERE r.owner_id = o.id) AS room_count,
             (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id AND t.active = 1) AS tenant_count
        FROM owners o ORDER BY o.created_at`);
   const items = owners.map((o) => `
     <div class="item"><div class="row">
-      <div><strong>${esc(o.name)}</strong><br><span class="muted">WA ${esc(o.whatsapp)}</span></div>
-      <span class="muted">${o.room_count} kamar • ${o.tenant_count} penyewa aktif</span>
+      <div><strong>${esc(o.name)}</strong><br><span class="muted">WA ${esc(o.whatsapp)} • pengingat ${offsetLabel(o.reminder_offset_days)}</span></div>
+      <span class="muted">${o.kost_count} kost • ${o.room_count} kamar • ${o.tenant_count} penyewa aktif</span>
     </div></div>`).join("");
+  const provider = activeWaProvider();
   return layout("Admin", session, `
     <h2>Admin — Pemilik Kost</h2>
-    ${message ? `<div class="item">${esc(message)}</div>` : ""}
+    ${message ? `<div class="okbox">${esc(message)}</div>` : ""}
+    <div class="item"><div class="row"><div>Gateway WhatsApp otomatis</div>
+      <span class="badge ${provider ? "paid" : "pending"}">${provider ? "Aktif: " + provider : "Dry-run (belum diatur)"}</span></div></div>
     ${items || `<p class="muted">Belum ada pemilik terdaftar.</p>`}
     <h2>Buat Akun Pemilik</h2>
     <div class="formbox">
@@ -450,34 +1135,63 @@ async function handleLogin(req, res) {
   return sendHtml(res, 401, loginPage("Nomor WhatsApp atau kata sandi salah."));
 }
 
+async function handleCreateKost(req, res, session) {
+  const form = await readBody(req);
+  const name = (form.get("name") || "").trim();
+  const city = (form.get("city") || "").trim();
+  const address = (form.get("address") || "").trim();
+  let color = form.get("color") || "";
+  if (!KOST_COLORS.includes(color)) color = KOST_COLORS[0];
+  if (name) {
+    await dbExecute(
+      "INSERT INTO kosts (owner_id, name, city, address, color) VALUES (?, ?, ?, ?, ?)",
+      [session.uid, name, city, address, color]);
+  }
+  return redirect(res, "/");
+}
+
 async function handleMarkPaid(req, res, session) {
   const form = await readBody(req);
   const tenantId = parseInt(form.get("tenant_id"), 10);
-  const period = currentPeriod();
+  let period = form.get("period") || currentPeriod();
+  if (!/^\d{4}-\d{2}$/.test(period)) period = currentPeriod();
   const rows = await dbQuery(
-    `SELECT t.id, r.price AS price FROM tenants t
+    `SELECT t.id, t.due_day, r.price AS price FROM tenants t
        LEFT JOIN rooms r ON r.id = t.room_id
       WHERE t.id = ? AND t.owner_id = ? AND t.active = 1`, [tenantId, session.uid]);
   if (rows.length) {
+    const dueDate = period + "-" + pad2(rows[0].due_day || 1);
     await dbExecute(
-      `INSERT INTO payments (owner_id, tenant_id, period, amount, status, paid_at)
-       VALUES (?, ?, ?, ?, 'paid', datetime('now'))
+      `INSERT INTO payments (owner_id, tenant_id, period, amount, status, paid_at, due_date)
+       VALUES (?, ?, ?, ?, 'paid', datetime('now'), ?)
        ON CONFLICT(tenant_id, period)
-       DO UPDATE SET status = 'paid', paid_at = datetime('now'), amount = excluded.amount`,
-      [session.uid, tenantId, period, rows[0].price || 0]);
+       DO UPDATE SET status = 'paid', paid_at = datetime('now'),
+                     amount = excluded.amount, due_date = excluded.due_date`,
+      [session.uid, tenantId, period, rows[0].price || 0, dueDate]);
   }
-  return redirect(res, "/");
+  let back = "/";
+  try {
+    const ref = new URL(req.headers.referer || "");
+    if (ref.pathname.startsWith("/")) back = ref.pathname;
+  } catch { /* keep default */ }
+  return redirect(res, back);
 }
 
 async function handleAddRoom(req, res, session) {
   const form = await readBody(req);
   const name = (form.get("name") || "").trim();
   const price = parseInt(form.get("price"), 10);
-  if (name && Number.isFinite(price) && price >= 0) {
-    await dbExecute("INSERT INTO rooms (owner_id, name, price) VALUES (?, ?, ?)",
-      [session.uid, name, price]);
+  const kostRaw = form.get("kost_id");
+  let kostId = kostRaw ? parseInt(kostRaw, 10) : null;
+  if (kostId) {
+    const ok = await dbQuery("SELECT id FROM kosts WHERE id = ? AND owner_id = ?", [kostId, session.uid]);
+    if (!ok.length) kostId = null;
   }
-  return redirect(res, "/rooms");
+  if (name && Number.isFinite(price) && price >= 0) {
+    await dbExecute("INSERT INTO rooms (owner_id, kost_id, name, price) VALUES (?, ?, ?, ?)",
+      [session.uid, kostId, name, price]);
+  }
+  return redirect(res, kostId ? "/kost/" + kostId : "/rooms");
 }
 
 async function handleAddTenant(req, res, session) {
@@ -489,16 +1203,18 @@ async function handleAddTenant(req, res, session) {
   let dueDay = parseInt(form.get("due_day"), 10);
   if (!Number.isFinite(dueDay) || dueDay < 1) dueDay = 1;
   if (dueDay > 28) dueDay = 28;
+  let back = "/tenants";
   if (name && whatsapp) {
     if (roomId) {
-      const ok = await dbQuery("SELECT id FROM rooms WHERE id = ? AND owner_id = ?", [roomId, session.uid]);
+      const ok = await dbQuery("SELECT id, kost_id FROM rooms WHERE id = ? AND owner_id = ?", [roomId, session.uid]);
       if (!ok.length) return redirect(res, "/tenants");
+      if (ok[0].kost_id) back = "/kost/" + ok[0].kost_id;
     }
     await dbExecute(
       "INSERT INTO tenants (owner_id, room_id, name, whatsapp, due_day) VALUES (?, ?, ?, ?, ?)",
       [session.uid, roomId, name, whatsapp, dueDay]);
   }
-  return redirect(res, "/tenants");
+  return redirect(res, back);
 }
 
 async function handleDeactivateTenant(req, res, session) {
@@ -509,6 +1225,24 @@ async function handleDeactivateTenant(req, res, session) {
       [tenantId, session.uid]);
   }
   return redirect(res, "/tenants");
+}
+
+async function handleSaveSettings(req, res, session) {
+  const form = await readBody(req);
+  const preset = form.get("preset");
+  let offset;
+  if (preset === "custom") {
+    offset = parseInt(form.get("custom_offset"), 10);
+    if (!Number.isFinite(offset)) offset = -1;
+  } else {
+    offset = parseInt(preset, 10);
+    if (!OFFSET_PRESETS.includes(offset)) offset = -1;
+  }
+  if (offset < -30) offset = -30;
+  if (offset > 30) offset = 30;
+  await dbExecute("UPDATE owners SET reminder_offset_days = ? WHERE id = ?", [offset, session.uid]);
+  return sendHtml(res, 200, await settingsPage(session,
+    "Pengaturan disimpan. Pengingat akan dikirim pada " + offsetLabel(offset) + " dari tanggal jatuh tempo."));
 }
 
 async function handleCreateOwner(req, res, session) {
@@ -530,6 +1264,25 @@ async function handleCreateOwner(req, res, session) {
   return sendHtml(res, 200, await adminPage(session, message));
 }
 
+// Protected on-demand trigger for an external scheduler (e.g. cron-job.org).
+// Only exists when CRON_SECRET is set; constant-shape behavior otherwise.
+async function handleRunChecks(req, res) {
+  if (!CRON_SECRET) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    return res.end("Tidak ditemukan");
+  }
+  const given = req.headers["x-cron-secret"] || "";
+  const a = Buffer.from(String(given));
+  const b = Buffer.from(CRON_SECRET);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    res.writeHead(403, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ ok: false, error: "forbidden" }));
+  }
+  const summary = await runDailyChecks();
+  res.writeHead(200, { "Content-Type": "application/json" });
+  return res.end(JSON.stringify({ ok: true, ...summary }));
+}
+
 // ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
@@ -543,6 +1296,10 @@ const server = http.createServer(async (req, res) => {
     if (path === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(JSON.stringify({ ok: true }));
+    }
+
+    if (path === "/internal/run-checks" && method === "POST") {
+      return await handleRunChecks(req, res);
     }
 
     if (path === "/login" && method === "GET") {
@@ -569,12 +1326,22 @@ const server = http.createServer(async (req, res) => {
 
     // Owner routes
     if (path === "/" && method === "GET") return sendHtml(res, 200, await dashboardPage(session));
+    const kostMatch = path.match(/^\/kost\/(\d+)$/);
+    if (kostMatch && method === "GET") {
+      const page = await kostPage(session, parseInt(kostMatch[1], 10));
+      if (page) return sendHtml(res, 200, page);
+      return redirect(res, "/");
+    }
+    if (path === "/kosts" && method === "POST") return await handleCreateKost(req, res, session);
     if (path === "/rooms" && method === "GET") return sendHtml(res, 200, await roomsPage(session));
     if (path === "/rooms" && method === "POST") return await handleAddRoom(req, res, session);
     if (path === "/tenants" && method === "GET") return sendHtml(res, 200, await tenantsPage(session));
     if (path === "/tenants" && method === "POST") return await handleAddTenant(req, res, session);
     if (path === "/tenants/deactivate" && method === "POST") return await handleDeactivateTenant(req, res, session);
+    if (path === "/payments" && method === "GET") return sendHtml(res, 200, await paymentsPage(session));
     if (path === "/payments/mark" && method === "POST") return await handleMarkPaid(req, res, session);
+    if (path === "/settings" && method === "GET") return sendHtml(res, 200, await settingsPage(session));
+    if (path === "/settings" && method === "POST") return await handleSaveSettings(req, res, session);
 
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     return res.end("Tidak ditemukan");
@@ -585,6 +1352,25 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, "0.0.0.0", () => {
-  console.log("Kost Tracker listening on port " + PORT);
-});
+async function start() {
+  await migrate();
+  console.log("Schema migration OK. WhatsApp provider: " + (activeWaProvider() || "dry-run"));
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log("Kost Tracker v2 listening on port " + PORT);
+  });
+  // Daily check: once at startup, then on an hourly tick (date-based and
+  // deduped via notifications_log, so repeat runs never double-notify).
+  runDailyChecks().catch((err) => console.error("[checks] startup run failed:", err));
+  setInterval(() => {
+    runDailyChecks().catch((err) => console.error("[checks] scheduled run failed:", err));
+  }, CHECK_INTERVAL_MS);
+}
+
+if (require.main === module) {
+  start().catch((err) => {
+    console.error("Startup failed:", err);
+    process.exit(1);
+  });
+}
+
+module.exports = { migrate, ensurePaymentsForPeriod, runDailyChecks, activeWaProvider, server };
