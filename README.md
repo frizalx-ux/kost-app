@@ -99,6 +99,14 @@ upgrade it automatically on boot.
 
 ## Versions
 
+- **v3.2.1** (2026-12-07): login hero full-viewport fix (presentation
+  only) — the hero photo is painted on `main.auth`, which inherited the
+  generic `main` rule's `max-width: 880px; margin: 0 auto`, so on
+  desktop it covered only a centered 880px column (phones were fine).
+  `main.auth` is now unconstrained (`max-width: none`, `width: 100%`,
+  `min-height: 100vh` with `100dvh` where supported) so the backdrop
+  spans the entire viewport edge-to-edge; the login card keeps its
+  centered max-width styling. No behavior changes.
 - **v3.2** (2026-12-07): photographic backgrounds (presentation only) —
   a warm, sunlit bedroom photo full-bleed on the login page under a warm
   dark gradient (the login card stays near-opaque, text contrast

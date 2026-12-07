@@ -36,6 +36,14 @@
  * License photos, credited in README.md), so the app stays a single
  * self-contained file with no external requests. No behavior changes.
  *
+ * v3.2.1 is a presentation-only bugfix: the login hero was painted on
+ * main.auth, which still inherited the generic main rule's
+ * max-width: 880px / margin: 0 auto, so on desktop the photo covered
+ * only a centered 880px column (phones, narrower than 880px, were
+ * unaffected). main.auth is now unconstrained (max-width: none,
+ * width: 100%, min-height 100vh/100dvh) so the backdrop spans the
+ * whole viewport; the card keeps its centered max-width styling.
+ *
  * Env vars:
  *   SERVER_PORT or PORT (default 3000; SERVER_PORT is the host-assigned port, e.g. on Botkeep)
  *   TURSO_DATABASE_URL e.g. https://<db>-<org>.turso.io  (libsql:// also works)
@@ -905,7 +913,8 @@ ${FAVICON}
              padding: 8px 13px; border-radius: 999px; font-family: inherit; transition: background .15s ease; }
   .linkbtn:hover { background: rgba(255,255,255,.28); }
   main { max-width: 880px; margin: 0 auto; padding: 24px 16px 48px; }
-  main.auth { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
+  main.auth { max-width: none; margin: 0; width: 100%; min-height: 100vh; min-height: 100dvh;
+              display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
   .authcard { width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--line-soft);
               border-radius: 20px; box-shadow: var(--shadow); padding: 34px 30px 30px; }
   .authhero { text-align: center; margin-bottom: 24px; }
@@ -1908,7 +1917,7 @@ function listenWithRetry(attemptsLeft) {
     }
   });
   server.listen(PORT, "0.0.0.0", () => {
-    console.log("Kost Tracker v3.2 listening on port " + PORT);
+    console.log("Kost Tracker v3.2.1 listening on port " + PORT);
   });
 }
 

@@ -202,6 +202,10 @@ function hashPw(pw) {
     lbody.includes('url("data:image/jpeg;base64,'));
   check("v3.2 login: card keeps near-opaque surface + backdrop blur",
     lbody.includes(".authcard { background: rgba(255,255,255,.96); backdrop-filter: blur(10px);"));
+  check("v3.2.1 login: auth backdrop spans the full viewport (unconstrained main, 100dvh, cover)",
+    lbody.includes("main.auth { max-width: none; margin: 0; width: 100%; min-height: 100vh; min-height: 100dvh;") &&
+    lbody.includes("background-size: cover; background-position: center; }") &&
+    lbody.includes(".authcard { width: 100%; max-width: 400px;"));
   check("v3.1 markers on login: authcard, brandmark, tagline, favicon, tokens, 44px button",
     lbody.includes('class="authcard"') && lbody.includes('class="brandmark"') &&
     lbody.includes("Kelola kost Anda dengan tenang") && lbody.includes("data:image/svg+xml") &&
