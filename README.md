@@ -81,13 +81,14 @@ can also trigger it via `POST /internal/run-checks` with the
 node tests/run-all.js
 ```
 
-Four suites (73 checks) run the real app against a fake Turso pipeline
+Four suites (79 checks) run the real app against a fake Turso pipeline
 server backed by in-process SQLite plus a fake recording WAHA server:
 tenant reminders (offsets, dedupe, toggle, invalid numbers, inactive
 tenants, paid payments), receipts (exactly-once, un-pay + re-pay, the
 printable page), dry-run logging, the v1→v3 and v2→v3 migrations
-(including a fixture with the production data shape), owner alerts, and
-the January rollover.
+(including a fixture with the production data shape), owner alerts, the
+January rollover, and render checks for the v3.1 design system and the
+v3.2 photographic backgrounds.
 
 ## Database
 
@@ -98,6 +99,23 @@ upgrade it automatically on boot.
 
 ## Versions
 
+- **v3.2** (2026-12-07): photographic backgrounds (presentation only) —
+  a warm, sunlit bedroom photo full-bleed on the login page under a warm
+  dark gradient (the login card stays near-opaque, text contrast
+  unchanged), and a sunlit apartment-facade photo as a subtle texture
+  inside the header band on signed-in pages (content areas keep the
+  clean cream background; the printed receipt contains no background
+  images). Both photos are embedded in `server.js` as base64 data URIs —
+  no external requests at runtime, no extra deploy files. Photo credits
+  (both Pexels License, free to use, no attribution required):
+  - Login hero: "Cozy bedroom with wooden bed and bedside tables" by
+    Curtis Adams —
+    https://www.pexels.com/photo/wooden-bedframe-in-a-bedroom-12119235/
+    (compressed to 1280×854 JPEG, ~120 KB before base64)
+  - Header texture: sunlit apartment facade with balconies, Pexels
+    photo 28241644 —
+    https://images.pexels.com/photos/28241644/pexels-photo-28241644.jpeg
+    (cropped to a 980×417 facade band, ~71 KB before base64)
 - **v3.1** (2026-12-07): design polish pass (presentation only) — elegant
   design system with a brand mark and sticky header, a redesigned login
   card, softer card/room-tile/status-pill styling, 44px touch targets,

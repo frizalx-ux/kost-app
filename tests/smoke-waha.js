@@ -191,6 +191,34 @@ function hashPw(pw) {
   check("payments page: paid row links to /receipt",
     pbody.includes("/payments/" + budiPay.id + "/receipt"));
 
+  // ---- v3.2 photographic backgrounds + v3.1 design markers ------------------
+  const jpegUris = (html) => [...html.matchAll(/url\("data:image\/jpeg;base64,([A-Za-z0-9+/=]{48})/g)].map((m) => m[1]);
+  res = await fetch(base + "/login");
+  const lbody = await res.text();
+  const heroUris = jpegUris(lbody);
+  check("v3.2 login: hero photo data-URI + warm dark overlay on main.auth",
+    res.status === 200 && heroUris.length === 1 &&
+    lbody.includes("main.auth { background-image: linear-gradient(160deg, rgba(43,28,12,.58)") &&
+    lbody.includes('url("data:image/jpeg;base64,'));
+  check("v3.2 login: card keeps near-opaque surface + backdrop blur",
+    lbody.includes(".authcard { background: rgba(255,255,255,.96); backdrop-filter: blur(10px);"));
+  check("v3.1 markers on login: authcard, brandmark, tagline, favicon, tokens, 44px button",
+    lbody.includes('class="authcard"') && lbody.includes('class="brandmark"') &&
+    lbody.includes("Kelola kost Anda dengan tenang") && lbody.includes("data:image/svg+xml") &&
+    lbody.includes("--radius: 16px;") && lbody.includes("min-height: 44px"));
+  res = await fetch(base + "/", { headers: { Cookie: cookie } });
+  const dbody = await res.text();
+  const headerUris = jpegUris(dbody);
+  check("v3.2 dashboard: facade photo data-URI inside header band under gradient",
+    res.status === 200 && headerUris.length === 1 &&
+    dbody.includes("header { background-image: linear-gradient(120deg, rgba(10,84,48,.93)") &&
+    dbody.includes('url("data:image/jpeg;base64,'));
+  check("v3.2: hero and header photos are different images",
+    heroUris.length === 1 && headerUris.length === 1 && heroUris[0] !== headerUris[0]);
+  check("v3.1 markers on dashboard: sticky header, brandmark, kostcard",
+    dbody.includes("header { position: sticky;") && dbody.includes('class="brandmark"') &&
+    dbody.includes('class="kostcard"'));
+
   // ---- settings page + save -------------------------------------------------
   res = await fetch(base + "/settings", { headers: { Cookie: cookie } });
   const sbody = await res.text();
