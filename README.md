@@ -98,6 +98,11 @@ upgrade it automatically on boot.
 
 ## Versions
 
+- **v3.1** (2026-12-07): design polish pass (presentation only) — elegant
+  design system with a brand mark and sticky header, a redesigned login
+  card, softer card/room-tile/status-pill styling, 44px touch targets,
+  tasteful empty states, an SVG favicon, and a printable receipt that
+  matches the app. No behavior changes.
 - **v3** (2026-12-07): automatic WhatsApp reminders to tenants (per-owner
   toggle + offsets, payment instructions) and automatic WhatsApp receipts
   with a printable kwitansi page.

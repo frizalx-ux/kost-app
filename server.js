@@ -25,6 +25,10 @@
  *     ('reminder'|'receipt') columns; uniqueness covers all four keys so
  *     owner alerts, tenant reminders, and receipts dedupe independently
  *
+ * v3.1 is a presentation-only pass: an elegant design system (brand mark,
+ * sticky header, refined cards/tiles/pills, 44px targets, tasteful empty
+ * states, matching printable receipt). No behavior changes.
+ *
  * Env vars:
  *   SERVER_PORT or PORT (default 3000; SERVER_PORT is the host-assigned port, e.g. on Botkeep)
  *   TURSO_DATABASE_URL e.g. https://<db>-<org>.turso.io  (libsql:// also works)
@@ -807,6 +811,15 @@ function readBody(req) {
   });
 }
 
+// Brand mark: a small inline-SVG house, used in the header and on the
+// login card. The favicon is the same mark as a data URI. Zero assets.
+const BRAND_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.2 12 4.5l8 6.7"/><path d="M6.2 9.8V19a1 1 0 0 0 1 1h9.6a1 1 0 0 0 1-1V9.8"/><path d="M10 20v-4.6h4V20"/></svg>`;
+const FAVICON = `<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230a5430'/%3E%3Cpath d='M5 12.4 12 6.2l7 6.2M7.4 10.8V18h9.2v-7.2' stroke='white' stroke-width='1.7' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">`;
+const EMPTY_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.2 12 4.5l8 6.7"/><path d="M6.2 9.8V19a1 1 0 0 0 1 1h9.6a1 1 0 0 0 1-1V9.8"/></svg>`;
+function emptyState(text) {
+  return `<div class="empty-state">${EMPTY_ICON}<p>${esc(text)}</p></div>`;
+}
+
 function layout(title, session, content) {
   const nav = session ? `
     <nav>
@@ -820,98 +833,152 @@ function layout(title, session, content) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0a5430">
 <title>${esc(title)} — Kost Tracker</title>
+${FAVICON}
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
+  :root {
+    --bg: #faf6ef; --surface: #ffffff; --ink: #2c2115; --ink-2: #57493a;
+    --muted: #77654f; --line: #e7d8bf; --line-soft: #f0e5d2;
+    --green: #0e7a43; --green-dark: #0a5c32; --green-ink: #0b6b39;
+    --radius: 16px;
+    --shadow: 0 1px 2px rgba(93,64,28,.05), 0 12px 32px rgba(93,64,28,.07);
+    --shadow-sm: 0 1px 2px rgba(93,64,28,.05), 0 4px 14px rgba(93,64,28,.05);
+    --ring: 0 0 0 3px rgba(14,122,67,.22);
+  }
   * { box-sizing: border-box; }
   body { font-family: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
-         margin: 0; background: #faf5ee; color: #2b2118; }
-  header { background: linear-gradient(120deg, #0d5c33, #178a50 60%, #e07856 130%); color: #fff;
-           padding: 16px 18px 14px; box-shadow: 0 2px 10px rgba(13,92,51,.25); }
-  header h1 { font-size: 20px; margin: 0; font-weight: 800; letter-spacing: .2px; }
-  header h1 .dot { color: #ffd9a0; }
+         margin: 0; background: var(--bg); color: var(--ink); line-height: 1.5;
+         font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
+  header { position: sticky; top: 0; z-index: 20; color: #fff;
+           background: linear-gradient(120deg, #0a5430, #12834a 58%, #dd7452 135%);
+           box-shadow: 0 6px 20px rgba(10,84,48,.22); }
+  @media (max-width: 719px) { header { position: static; } }
+  .header-in { max-width: 880px; margin: 0 auto; padding: 12px 16px 14px; }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brandmark { display: inline-flex; align-items: center; justify-content: center; flex: none;
+               width: 34px; height: 34px; border-radius: 10px;
+               background: rgba(255,255,255,.16); box-shadow: inset 0 0 0 1px rgba(255,255,255,.28); }
+  .brandmark svg { width: 20px; height: 20px; }
+  .brandname { font-size: 19px; font-weight: 800; letter-spacing: -.01em; }
+  .brandname .dot { color: #ffd9a0; }
   nav { display: flex; gap: 6px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
   nav a { color: #fff; text-decoration: none; font-weight: 600; font-size: 13.5px;
-          padding: 6px 11px; border-radius: 999px; background: rgba(255,255,255,.14); }
+          min-height: 40px; display: inline-flex; align-items: center;
+          padding: 8px 13px; border-radius: 999px; background: rgba(255,255,255,.14);
+          transition: background .15s ease; }
   nav a:hover { background: rgba(255,255,255,.28); }
+  nav a:focus-visible, .linkbtn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(255,255,255,.55); }
   .linkbtn { background: rgba(255,255,255,.14); border: none; color: #fff; font-weight: 600;
-             font-size: 13.5px; cursor: pointer; padding: 6px 11px; border-radius: 999px; }
-  main { max-width: 860px; margin: 0 auto; padding: 20px 16px 40px; }
+             font-size: 13.5px; cursor: pointer; min-height: 40px; display: inline-flex; align-items: center;
+             padding: 8px 13px; border-radius: 999px; font-family: inherit; transition: background .15s ease; }
+  .linkbtn:hover { background: rgba(255,255,255,.28); }
+  main { max-width: 880px; margin: 0 auto; padding: 24px 16px 48px; }
+  main.auth { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
+  .authcard { width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--line-soft);
+              border-radius: 20px; box-shadow: var(--shadow); padding: 34px 30px 30px; }
+  .authhero { text-align: center; margin-bottom: 24px; }
+  .authhero .brandmark { width: 58px; height: 58px; border-radius: 17px;
+              background: linear-gradient(135deg, #0a5430, #12834a 60%, #dd7452 145%);
+              box-shadow: 0 10px 22px rgba(10,84,48,.28); }
+  .authhero .brandmark svg { width: 31px; height: 31px; }
+  .authhero h2 { font-size: 25px; margin: 15px 0 5px; letter-spacing: -.02em; }
+  .authhero .tagline { color: var(--muted); font-size: 14px; margin: 0; line-height: 1.55; }
   .greet { margin: 2px 0 4px; }
-  .greet h2 { font-size: 24px; margin: 0 0 2px; font-weight: 800; }
-  .greet .sub { color: #7a6a58; font-size: 14px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin: 16px 0 8px; }
-  .card { background: #fff; border-radius: 16px; padding: 16px 14px; box-shadow: 0 2px 8px rgba(90,60,20,.07);
-          border: 1px solid #f0e6d8; }
-  .card .num { font-size: 27px; font-weight: 800; line-height: 1.1; }
-  .card .lbl { font-size: 12.5px; color: #8a7a63; margin-top: 3px; font-weight: 600; }
-  .card.warn .num { color: #c0392b; }
-  .card.good .num { color: #178a50; }
-  .kostcard { display: block; background: #fff; border-radius: 16px; padding: 16px; margin-bottom: 12px;
-              box-shadow: 0 2px 8px rgba(90,60,20,.07); border: 1px solid #f0e6d8; border-left: 6px solid #ccc;
-              text-decoration: none; color: inherit; }
-  .kostcard:hover { box-shadow: 0 4px 16px rgba(90,60,20,.13); }
+  .greet h2 { font-size: 25px; margin: 0 0 3px; font-weight: 800; letter-spacing: -.02em; }
+  .greet .sub { color: var(--muted); font-size: 14px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin: 18px 0 10px; }
+  .card { background: var(--surface); border-radius: var(--radius); padding: 18px 16px;
+          box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft); }
+  .card .num { font-size: clamp(21px, 6vw, 27px); font-weight: 800; line-height: 1.15; letter-spacing: -.02em; }
+  .card .lbl { font-size: 12.5px; color: var(--muted); margin-top: 4px; font-weight: 600; }
+  .card.warn .num { color: #b02a1e; }
+  .card.good .num { color: var(--green-ink); }
+  .kostcard { display: block; background: var(--surface); border-radius: var(--radius); padding: 18px; margin-bottom: 12px;
+              box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft); border-left: 5px solid #ccc;
+              text-decoration: none; color: inherit; transition: box-shadow .15s ease; }
+  .kostcard:hover { box-shadow: var(--shadow); }
   .kostcard .row { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
-  .kostcard h3 { margin: 0; font-size: 18px; font-weight: 800; }
-  .citybadge { font-size: 11.5px; padding: 3px 10px; border-radius: 999px; font-weight: 700;
-               background: #fdf0e4; color: #b45a1b; white-space: nowrap; }
-  .koststats { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 10px; font-size: 13px; color: #6d5c47; }
-  .koststats b { color: #2b2118; }
-  .item { background: #fff; border-radius: 14px; padding: 13px 15px; margin-bottom: 10px;
-          box-shadow: 0 1px 4px rgba(90,60,20,.06); border: 1px solid #f0e6d8; }
-  .item .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .badge { font-size: 12px; padding: 3px 10px; border-radius: 999px; font-weight: 700; white-space: nowrap; }
-  .paid { background: #e0f5e8; color: #0d7038; }
-  .duesoon { background: #fdf0d0; color: #9a6a00; }
-  .overdue, .unpaid { background: #fde3e0; color: #b02a1e; }
-  .pending { background: #e8eef4; color: #40607e; }
-  .empty { background: #eceae6; color: #77705f; }
-  .roomgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
-  .roomtile { border-radius: 14px; padding: 14px; border: 1.5px solid #eee; background: #fff;
-              box-shadow: 0 1px 4px rgba(90,60,20,.05); }
-  .roomtile .rname { font-weight: 800; font-size: 15.5px; margin-bottom: 2px; }
-  .roomtile .rprice { font-size: 12.5px; color: #8a7a63; margin-bottom: 9px; }
-  .roomtile .rtenant { font-size: 13px; margin-top: 8px; }
-  .roomtile.st-paid { border-color: #9adbb6; background: #f2fbf5; }
-  .roomtile.st-duesoon { border-color: #f0d48a; background: #fffaf0; }
-  .roomtile.st-overdue { border-color: #f2a49c; background: #fff5f3; }
-  .roomtile.st-empty { border-color: #ddd8ce; background: #faf9f6; }
-  .roomtile.st-pending { border-color: #c3d3e2; background: #f6fafc; }
-  .btn { display: inline-block; background: #178a50; color: #fff; border: none; border-radius: 10px;
-         padding: 9px 15px; font-size: 14px; font-weight: 700; text-decoration: none; cursor: pointer;
-         font-family: inherit; }
-  .btn:hover { background: #12703f; }
-  .btn.secondary { background: #f0e9dd; color: #4a3a28; }
-  .btn.secondary:hover { background: #e4dac6; }
-  .btn.wa { background: #25d366; color: #06330f; }
-  .btn.small { padding: 6px 11px; font-size: 13px; border-radius: 8px; }
+  .kostcard h3 { margin: 0; font-size: 18px; font-weight: 800; letter-spacing: -.01em; }
+  .citybadge { font-size: 11.5px; padding: 4px 10px; border-radius: 999px; font-weight: 700;
+               background: #fdf0e2; color: #a8541c; white-space: nowrap; }
+  .koststats { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 10px; font-size: 13px; color: var(--ink-2); }
+  .koststats b { color: var(--ink); }
+  .item { background: var(--surface); border-radius: 14px; padding: 14px 16px; margin-bottom: 10px;
+          box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft); }
+  .item .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .item .row > div:first-child { min-width: 0; }
+  .badge { font-size: 11.5px; padding: 4px 10px; border-radius: 999px; font-weight: 700;
+           letter-spacing: .01em; white-space: nowrap; }
+  .paid { background: #e2f3e9; color: #0b6b39; }
+  .duesoon { background: #faf0d3; color: #86600a; }
+  .overdue, .unpaid { background: #fae7e3; color: #9c2b1d; }
+  .pending { background: #e8eef4; color: #3c5a75; }
+  .empty { background: #efede7; color: #6f6a5c; }
+  .roomgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+  .roomtile { border-radius: var(--radius); padding: 16px; border: 1px solid var(--line-soft);
+              background: var(--surface); box-shadow: var(--shadow-sm); }
+  .roomtile .rname { font-weight: 800; font-size: 15.5px; margin-bottom: 2px; letter-spacing: -.01em; }
+  .roomtile .rprice { font-size: 12.5px; color: var(--muted); margin-bottom: 10px; }
+  .roomtile .rtenant { font-size: 13px; margin-top: 9px; }
+  .roomtile.st-paid { border-color: #cde7d6; background: #f4faf6; }
+  .roomtile.st-duesoon { border-color: #ecdcae; background: #fdf9ec; }
+  .roomtile.st-overdue { border-color: #f0c8c0; background: #fdf4f2; }
+  .roomtile.st-empty { border-color: #e4ded0; background: #fbfaf7; }
+  .roomtile.st-pending { border-color: #cfdce8; background: #f5f8fb; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+         min-height: 44px; background: var(--green); color: #fff; border: 1px solid transparent;
+         border-radius: 12px; padding: 10px 18px; font-size: 14.5px; font-weight: 700;
+         text-decoration: none; cursor: pointer; font-family: inherit;
+         transition: background .15s ease, transform .05s ease, box-shadow .15s ease; }
+  .btn:hover { background: var(--green-dark); }
+  .btn:active { transform: translateY(1px); }
+  .btn:focus-visible { outline: none; box-shadow: var(--ring); }
+  .btn.secondary { background: #f3ecdd; color: #4a3a28; }
+  .btn.secondary:hover { background: #e9dfc9; }
+  .btn.wa { background: #20bd5a; color: #04330f; }
+  .btn.wa:hover { background: #1aa64e; }
+  .btn.small { min-height: 44px; padding: 8px 13px; font-size: 13px; border-radius: 10px; }
   form.inline { display: inline; }
-  .formbox { background: #fff; border-radius: 16px; padding: 18px; box-shadow: 0 2px 8px rgba(90,60,20,.07);
-             border: 1px solid #f0e6d8; }
-  label { display: block; font-size: 13px; font-weight: 700; margin: 12px 0 5px; color: #4a3a28; }
-  input, select, textarea { width: 100%; padding: 10px 12px; border: 1.5px solid #ddd2bf; border-radius: 10px;
-                            font-size: 15px; font-family: inherit; background: #fffdf9; }
-  input:focus, select:focus { outline: 2px solid #178a50; border-color: #178a50; }
-  .error { background: #fde3e0; color: #b02a1e; padding: 11px; border-radius: 10px; margin-bottom: 12px; font-size: 14px; }
-  .okbox { background: #e0f5e8; color: #0d7038; padding: 11px; border-radius: 10px; margin-bottom: 12px; font-size: 14px; }
-  .muted { color: #8a7a63; font-size: 13px; }
-  h2 { font-size: 18px; margin: 24px 0 12px; font-weight: 800; }
+  .formbox { background: var(--surface); border-radius: var(--radius); padding: 20px;
+             box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft); }
+  label { display: block; font-size: 13px; font-weight: 700; margin: 14px 0 6px; color: #4a3a28; }
+  input, select, textarea { width: 100%; min-height: 48px; padding: 11px 13px; border: 1px solid #ddd0ba;
+                            border-radius: 12px; font-size: 15px; font-family: inherit; background: #fff;
+                            color: var(--ink); transition: border-color .15s ease, box-shadow .15s ease; }
+  textarea { min-height: 0; }
+  input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; accent-color: var(--green); }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--green); box-shadow: var(--ring); }
+  .error { background: #fae7e3; color: #9c2b1d; padding: 12px 14px; border-radius: 12px; margin-bottom: 12px; font-size: 14px; }
+  .okbox { background: #e2f3e9; color: #0b6b39; padding: 12px 14px; border-radius: 12px; margin-bottom: 12px; font-size: 14px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  h2 { font-size: 17.5px; margin: 26px 0 12px; font-weight: 800; letter-spacing: -.01em; }
   h2:first-child { margin-top: 0; }
+  .empty-state { text-align: center; color: var(--muted); font-size: 14px; padding: 24px 16px;
+                 background: var(--surface); border: 1px dashed #ddd0ba; border-radius: var(--radius);
+                 margin-bottom: 12px; }
+  .empty-state svg { width: 26px; height: 26px; opacity: .5; margin-bottom: 7px; }
+  .empty-state p { margin: 0; }
   .swatches { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
   .swatches label { margin: 0; cursor: pointer; }
   .swatches input { position: absolute; opacity: 0; width: auto; }
   .swatch { display: inline-block; width: 34px; height: 34px; border-radius: 50%; border: 3px solid transparent; }
   .swatches input:checked + .swatch { border-color: #2b2118; }
-  .radios label { display: flex; gap: 8px; align-items: center; font-weight: 600; margin: 7px 0; cursor: pointer; }
-  .radios input { width: auto; }
-  .logmsg { white-space: pre-wrap; font-size: 13px; color: #57493a; margin-top: 6px; }
-  .backlink { font-size: 13.5px; font-weight: 700; color: #178a50; text-decoration: none; }
+  .radios label { display: flex; gap: 9px; align-items: center; font-weight: 600; margin: 4px 0;
+                  min-height: 36px; cursor: pointer; }
+  .radios input { width: auto; flex: none; }
+  .logmsg { white-space: pre-wrap; font-size: 13px; color: var(--ink-2); margin-top: 6px; line-height: 1.55; }
+  .backlink { font-size: 13.5px; font-weight: 700; color: var(--green-dark); text-decoration: none; }
+  .backlink:hover { text-decoration: underline; }
+  a:focus-visible { outline: none; box-shadow: var(--ring); border-radius: 6px; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
-<header><h1>Kost<span class="dot">•</span>Tracker</h1>${nav}</header>
-<main>${content}</main>
+${session ? `<header><div class="header-in"><div class="brand"><span class="brandmark">${BRAND_SVG}</span><span class="brandname">Kost<span class="dot">•</span>Tracker</span></div>${nav}</div></header>` : ""}
+<main${session ? "" : ` class="auth"`}>${content}</main>
 </body>
 </html>`;
 }
@@ -922,16 +989,19 @@ function layout(title, session, content) {
 
 function loginPage(error) {
   return layout("Masuk", null, `
-    <div class="formbox" style="max-width:420px; margin:24px auto;">
-      <h2 style="margin-top:0;">Selamat datang kembali</h2>
-      <p class="muted" style="margin-top:-6px;">Masuk untuk mengelola kost Anda.</p>
+    <div class="authcard">
+      <div class="authhero">
+        <span class="brandmark">${BRAND_SVG}</span>
+        <h2>Kost Tracker</h2>
+        <p class="tagline">Kelola kost Anda dengan tenang — tagihan, pengingat, dan kwitansi berjalan otomatis.</p>
+      </div>
       ${error ? `<div class="error">${esc(error)}</div>` : ""}
       <form method="post" action="/login">
         <label>Nomor WhatsApp</label>
-        <input name="whatsapp" type="tel" inputmode="tel" placeholder="08xxxxxxxxxx" required>
+        <input name="whatsapp" type="tel" inputmode="tel" placeholder="08xxxxxxxxxx" autocomplete="username" required>
         <label>Kata Sandi</label>
-        <input name="password" type="password" required>
-        <p><button class="btn" type="submit" style="width:100%;">Masuk</button></p>
+        <input name="password" type="password" autocomplete="current-password" required>
+        <p style="margin:20px 0 0;"><button class="btn" type="submit" style="width:100%;">Masuk</button></p>
       </form>
     </div>`);
 }
@@ -1044,7 +1114,7 @@ async function dashboardPage(session) {
       <div class="card ${overdue.c ? "warn" : ""}"><div class="num">${overdue.c}</div><div class="lbl">Telat Bayar</div></div>
     </div>
     <h2>Kost Saya</h2>
-    ${kostCards || `<p class="muted">Belum ada kost. Tambahkan kost pertama Anda di bawah ini — Anda bisa punya beberapa kost di kota berbeda.</p>`}
+    ${kostCards || emptyState("Belum ada kost. Tambahkan kost pertama Anda di bawah ini — Anda bisa punya beberapa kost di kota berbeda.")}
     <div class="formbox">
       <form method="post" action="/kosts">
         <label>Nama Kost</label>
@@ -1059,7 +1129,7 @@ async function dashboardPage(session) {
       </form>
     </div>
     <h2>Perlu Perhatian — Belum Bayar</h2>
-    ${attentionItems || `<p class="muted">Semua penyewa sudah membayar. Kerja bagus!</p>`}`);
+    ${attentionItems || emptyState("Semua penyewa sudah membayar. Kerja bagus!")}`);
 }
 
 async function kostPage(session, kostId) {
@@ -1120,7 +1190,7 @@ async function kostPage(session, kostId) {
       <div class="card good"><div class="num">${rp(collectedHere)}</div><div class="lbl">Terkumpul — ${esc(periodLabel(period))}</div></div>
     </div>
     <h2>Peta Kamar</h2>
-    <div class="roomgrid">${tiles || `<p class="muted">Belum ada kamar di kost ini.</p>`}</div>
+    ${tiles ? `<div class="roomgrid">${tiles}</div>` : emptyState("Belum ada kamar di kost ini.")}
     <h2>Tambah Kamar di ${esc(kost.name)}</h2>
     <div class="formbox">
       <form method="post" action="/rooms">
@@ -1182,7 +1252,7 @@ async function roomsPage(session) {
   for (const k of kosts) {
     const kr = rooms.filter((r) => r.kost_id === k.id);
     sections += `<h2><span style="display:inline-block; width:12px; height:12px; border-radius:50%; background:${esc(k.color)}; margin-right:6px;"></span>${esc(k.name)}${k.city ? ` <span class="citybadge">${esc(k.city)}</span>` : ""}</h2>
-      <div class="roomgrid">${kr.map(tile).join("") || `<p class="muted">Belum ada kamar.</p>`}</div>`;
+      ${kr.length ? `<div class="roomgrid">${kr.map(tile).join("")}</div>` : emptyState("Belum ada kamar.")}`;
   }
   const orphans = rooms.filter((r) => !r.kost_id);
   if (orphans.length) {
@@ -1192,7 +1262,7 @@ async function roomsPage(session) {
 
   return layout("Kamar", session, `
     <h2>Semua Kamar</h2>
-    ${sections || `<p class="muted">Belum ada kamar. Buat kost dulu di Dashboard, lalu tambahkan kamar.</p>`}
+    ${sections || emptyState("Belum ada kamar. Buat kost dulu di Dashboard, lalu tambahkan kamar.")}
     <h2>Tambah Kamar</h2>
     <div class="formbox">
       <form method="post" action="/rooms">
@@ -1246,7 +1316,7 @@ async function tenantsPage(session) {
 
   return layout("Penyewa", session, `
     <h2>Daftar Penyewa</h2>
-    ${items || `<p class="muted">Belum ada penyewa.</p>`}
+    ${items || emptyState("Belum ada penyewa.")}
     <h2>Tambah Penyewa</h2>
     <div class="formbox">
       <form method="post" action="/tenants">
@@ -1305,7 +1375,7 @@ async function paymentsPage(session) {
   }
   return layout("Pembayaran", session, `
     <h2>Riwayat Pembayaran</h2>
-    ${html || `<p class="muted">Belum ada data pembayaran. Tagihan bulan ini dibuat otomatis untuk setiap penyewa aktif yang punya kamar.</p>`}`);
+    ${html || emptyState("Belum ada data pembayaran. Tagihan bulan ini dibuat otomatis untuk setiap penyewa aktif yang punya kamar.")}`);
 }
 
 // Printable kwitansi for one paid payment (owner-only). Standalone clean
@@ -1333,29 +1403,50 @@ async function receiptPage(session, paymentId) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kwitansi ${esc(receiptNumber(p.payment_id, p.period))} — Kost Tracker</title>
+${FAVICON}
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
   * { box-sizing: border-box; }
-  body { font-family: "Segoe UI", system-ui, sans-serif; margin: 0; background: #f3efe8; color: #222; }
-  .sheet { max-width: 640px; margin: 28px auto; background: #fff; padding: 36px 40px;
-           border: 1px solid #ddd; border-radius: 6px; }
-  .head { text-align: center; border-bottom: 3px double #333; padding-bottom: 14px; margin-bottom: 20px; }
-  .head h1 { margin: 0; font-size: 22px; letter-spacing: 1px; }
-  .head .kost { font-size: 17px; font-weight: 700; margin-top: 8px; }
-  .head .addr { font-size: 13px; color: #555; }
-  .head .no { font-size: 13px; color: #555; margin-top: 6px; }
+  body { font-family: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+         margin: 0; background: #faf6ef; color: #2c2115; line-height: 1.5;
+         font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
+  .sheet { max-width: 640px; margin: 32px auto 20px; background: #fff; padding: 38px 42px;
+           border: 1px solid #f0e5d2; border-radius: 18px;
+           box-shadow: 0 1px 2px rgba(93,64,28,.05), 0 12px 32px rgba(93,64,28,.07); }
+  .head { text-align: center; padding-bottom: 18px; margin-bottom: 22px;
+          border-bottom: 2px solid #f0e5d2; position: relative; }
+  .head::after { content: ""; position: absolute; left: 0; right: 0; bottom: -2px; height: 2px;
+          background: linear-gradient(90deg, #0a5430, #12834a 60%, #dd7452); opacity: .85; }
+  .brandmark { display: inline-flex; align-items: center; justify-content: center;
+          width: 46px; height: 46px; border-radius: 13px; margin-bottom: 12px;
+          background: linear-gradient(135deg, #0a5430, #12834a 60%, #dd7452 145%);
+          box-shadow: 0 8px 18px rgba(10,84,48,.25); }
+  .brandmark svg { width: 25px; height: 25px; }
+  .head h1 { margin: 0; font-size: 21px; letter-spacing: .04em; font-weight: 800; }
+  .head .kost { font-size: 17px; font-weight: 700; margin-top: 10px; }
+  .head .addr { font-size: 13px; color: #77654f; margin-top: 2px; }
+  .head .no { font-size: 13px; color: #77654f; margin-top: 8px; font-weight: 600; }
   table { width: 100%; border-collapse: collapse; font-size: 15px; }
-  td { padding: 7px 4px; vertical-align: top; }
-  td.k { width: 170px; color: #555; }
-  .amount { font-size: 21px; font-weight: 800; }
-  .stamp { display: inline-block; margin-top: 22px; padding: 7px 22px; border: 3px solid #178a50;
-           color: #178a50; font-weight: 800; font-size: 19px; letter-spacing: 3px;
-           border-radius: 6px; transform: rotate(-4deg); }
-  .foot { margin-top: 28px; font-size: 13px; color: #666; text-align: center; }
-  .actions { max-width: 640px; margin: 0 auto 30px; text-align: center; }
-  .actions button, .actions a { font-size: 14px; padding: 9px 16px; margin: 0 4px; cursor: pointer; }
+  td { padding: 9px 4px; vertical-align: top; border-bottom: 1px solid #f4ecdc; }
+  tr:last-child td { border-bottom: none; }
+  td.k { width: 170px; color: #77654f; font-weight: 600; }
+  .amount { font-size: 22px; font-weight: 800; letter-spacing: -.01em; color: #0b6b39; }
+  .stamp { display: inline-block; margin-top: 24px; padding: 8px 24px; border: 2.5px solid #0e7a43;
+           color: #0b6b39; font-weight: 800; font-size: 19px; letter-spacing: 3px;
+           border-radius: 10px; transform: rotate(-4deg); background: #f4faf6; }
+  .foot { margin-top: 30px; font-size: 13px; color: #77654f; text-align: center; line-height: 1.6; }
+  .actions { max-width: 640px; margin: 0 auto 34px; text-align: center; }
+  .actions button, .actions a { display: inline-flex; align-items: center; justify-content: center;
+           min-height: 44px; font-size: 14px; font-weight: 700; padding: 10px 18px; margin: 0 4px;
+           cursor: pointer; border-radius: 12px; font-family: inherit; text-decoration: none; }
+  .actions button { background: #0e7a43; color: #fff; border: 1px solid transparent; }
+  .actions button:hover { background: #0a5c32; }
+  .actions a { background: #f3ecdd; color: #4a3a28; }
+  .actions a:hover { background: #e9dfc9; }
   @media print {
     body { background: #fff; }
-    .sheet { margin: 0; border: none; border-radius: 0; }
+    .sheet { margin: 0; border: none; border-radius: 0; box-shadow: none; }
     .noprint { display: none !important; }
   }
 </style>
@@ -1363,6 +1454,7 @@ async function receiptPage(session, paymentId) {
 <body>
 <div class="sheet">
   <div class="head">
+    <span class="brandmark">${BRAND_SVG}</span>
     <h1>KWITANSI / BUKTI PEMBAYARAN</h1>
     <div class="kost">${esc(p.kost_name || "Kost")}</div>
     ${p.kost_address || p.kost_city ? `<div class="addr">${esc([p.kost_address, p.kost_city].filter(Boolean).join(", "))}</div>` : ""}
@@ -1461,7 +1553,7 @@ async function settingsPage(session, message) {
       <p class="muted">Saat ini: Anda diingatkan pada <b>${offsetLabel(offset)}</b> dari tanggal jatuh tempo setiap penyewa. Pengingat ke penyewa: <b>${tenantOn ? "AKTIF pada " + tenantOffsets.map(offsetLabel).join(", ") : "NONAKTIF"}</b>. Tagihan setiap bulan dibuat otomatis oleh sistem. Saat penyewa ditandai lunas, kwitansi WhatsApp otomatis terkirim ke penyewa (satu kali per tagihan).</p>
     </div>
     <h2>Log Notifikasi Terakhir</h2>
-    ${logItems || `<p class="muted">Belum ada notifikasi tercatat.</p>`}`);
+    ${logItems || emptyState("Belum ada notifikasi tercatat.")}`);
 }
 
 async function adminPage(session, message) {
@@ -1482,7 +1574,7 @@ async function adminPage(session, message) {
     ${message ? `<div class="okbox">${esc(message)}</div>` : ""}
     <div class="item"><div class="row"><div>Gateway WhatsApp otomatis</div>
       <span class="badge ${provider ? "paid" : "pending"}">${provider ? "Aktif: " + provider : "Dry-run (belum diatur)"}</span></div></div>
-    ${items || `<p class="muted">Belum ada pemilik terdaftar.</p>`}
+    ${items || emptyState("Belum ada pemilik terdaftar.")}
     <h2>Buat Akun Pemilik</h2>
     <div class="formbox">
       <form method="post" action="/admin/owners">
@@ -1786,7 +1878,7 @@ function listenWithRetry(attemptsLeft) {
     }
   });
   server.listen(PORT, "0.0.0.0", () => {
-    console.log("Kost Tracker v3 listening on port " + PORT);
+    console.log("Kost Tracker v3.1 listening on port " + PORT);
   });
 }
 
