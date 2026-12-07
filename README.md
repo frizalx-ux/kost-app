@@ -19,6 +19,21 @@ A web app for Indonesian kost (boarding-house) owners:
   self-hosted **WAHA** server or **Fonnte** (env `WA_PROVIDER`); with no
   provider configured it runs in dry-run mode and only logs the messages
   (table `notifications_log`, never notified twice for the same payment)
+- **Automatic WhatsApp reminders to tenants (v3)**: tenants are messaged
+  directly on the owner's chosen tenant offsets (default H-3 and H-1,
+  editable on the Pengaturan page, can be switched off per owner). The
+  friendly Indonesian message greets the tenant by name and includes the
+  kost + room, amount, due date, and the owner's free-text payment
+  instructions (`payment_info`, e.g. "Transfer BCA 1234567890 a.n. Budi")
+  when set. Tenants without a valid WhatsApp number are skipped and logged;
+  paid payments and inactive tenants are never reminded
+- **Automatic receipts / kwitansi (v3)**: when a payment is marked paid, the
+  tenant automatically receives a WhatsApp receipt (receipt number
+  `KW-<period>-<payment id>`, kost, room, tenant, period, amount, payment
+  date, status LUNAS) — exactly once per payment, even if it is un-marked
+  and re-marked. The same receipt is available as a printable page at
+  `/payments/:id/receipt` (owner login required), linked from the payments
+  list for every paid payment
 - One-tap WhatsApp reminder to the tenant (wa.me link with a polite,
   prefilled Indonesian message), mark-as-paid, full payment history
 - Multi-owner: every owner logs in with their WhatsApp number + password and
@@ -31,7 +46,11 @@ npm dependencies (Node built-ins only). Data lives in a Turso (libSQL)
 database, accessed over its HTTPS pipeline API. The schema migrates itself
 idempotently on startup (v1 databases are upgraded in place; owners whose
 rooms predate kosts get a default "Kost Utama" and their rooms are moved
-into it, so nothing is ever orphaned).
+into it, so nothing is ever orphaned). The v3 migration adds the tenant
+reminder settings to `owners` and rebuilds `notifications_log` once to add
+`recipient` ('owner' | 'tenant') and `kind` ('reminder' | 'receipt') with
+uniqueness on `(payment_id, offset_days, recipient, kind)` — all existing
+rows are preserved and marked as owner reminders.
 
 ## Run locally
 
@@ -56,23 +75,49 @@ month's payments and sends due-date notifications; an external scheduler
 can also trigger it via `POST /internal/run-checks` with the
 `x-cron-secret` header when `CRON_SECRET` is set.
 
+## Tests
+
+```bash
+node tests/run-all.js
+```
+
+Four suites (73 checks) run the real app against a fake Turso pipeline
+server backed by in-process SQLite plus a fake recording WAHA server:
+tenant reminders (offsets, dedupe, toggle, invalid numbers, inactive
+tenants, paid payments), receipts (exactly-once, un-pay + re-pay, the
+printable page), dry-run logging, the v1→v3 and v2→v3 migrations
+(including a fixture with the production data shape), owner alerts, and
+the January rollover.
+
 ## Database
 
 Schema is in `schema.sql` (tables: `owners`, `kosts`, `rooms`, `tenants`,
 `payments`, `notifications_log`). It was first applied to fx's Turso
-database **fx-main** (org `fx-studio`, Singapore) on 2026-12-05; v2 upgrades
-it automatically on boot.
+database **fx-main** (org `fx-studio`, Singapore) on 2026-12-05; v2 and v3
+upgrade it automatically on boot.
+
+## Versions
+
+- **v3** (2026-12-07): automatic WhatsApp reminders to tenants (per-owner
+  toggle + offsets, payment instructions) and automatic WhatsApp receipts
+  with a printable kwitansi page.
+- **v2** (2026-12-05): multiple kosts per owner, owner WhatsApp alerts via
+  WAHA/Fonnte, `notifications_log`.
+- **v1** (2026-12-05): rooms, tenants, monthly payments, one-tap wa.me
+  reminders.
 
 ## Deploy notes
 
-- Hosted on **Altare** from this GitHub repo (auto-deploy on push to
-  `main`); the app is a plain Node HTTP server listening on
-  `SERVER_PORT`/`PORT`, no build step, no dependencies to install.
+- Hosted on **Botkeep** (workload `kost-app`, live at
+  https://kost.fx-studio.web.id) from a ZIP of the app files; the app is a
+  plain Node HTTP server listening on `SERVER_PORT`/`PORT`, no build step,
+  no dependencies to install.
 - The database token must be a **per-database** auth token for fx-main,
   minted via the Turso Platform API or dashboard. Set it as a host
   secret/env var (`TURSO_AUTH_TOKEN`) — never commit it to this repo or
   bake it into the code.
 - `ADMIN_WHATSAPP`, `ADMIN_PASSWORD`, `SESSION_SECRET`, gateway tokens, and
   `CRON_SECRET` are also set as host env vars/secrets only.
-- After deploy, point a subdomain of fx-studio.web.id at the app via
-  Cloudflare DNS (needs fx's approval and a Cloudflare zone-scope upgrade).
+- WhatsApp sending is live via a self-hosted WAHA instance
+  (`WA_PROVIDER=waha`); the WAHA session belongs to the kost service
+  number, so sends keep working while the WAHA host is awake.

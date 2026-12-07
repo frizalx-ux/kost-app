@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 /**
- * Kost Tracker v2 — aplikasi web untuk pemilik kost (boarding house).
+ * Kost Tracker v3 — aplikasi web untuk pemilik kost (boarding house).
  *
  * Zero npm dependencies: only Node built-ins (http, crypto) + global fetch.
  * Data lives in a Turso (libSQL) database, reached over its HTTP API.
@@ -13,6 +13,17 @@
  *     Fonnte (env WA_PROVIDER; dry-run mode when no provider is configured:
  *     messages are only logged)
  *   - Owner-configurable reminder offset (H-3, H-1, H0, H+1, H+3, custom)
+ *
+ * v3 adds:
+ *   - Automatic WhatsApp due-date reminders TO THE TENANT (per-owner
+ *     on/off toggle + own offset list, default H-3 and H-1, plus a
+ *     free-text "payment instructions" line included in the message)
+ *   - Automatic WhatsApp receipt (kwitansi) to the tenant when a payment
+ *     is marked paid — exactly once per payment — plus a printable
+ *     receipt page at /payments/:id/receipt
+ *   - notifications_log gains recipient ('owner'|'tenant') and kind
+ *     ('reminder'|'receipt') columns; uniqueness covers all four keys so
+ *     owner alerts, tenant reminders, and receipts dedupe independently
  *
  * Env vars:
  *   SERVER_PORT or PORT (default 3000; SERVER_PORT is the host-assigned port, e.g. on Botkeep)
@@ -351,11 +362,13 @@ const SCHEMA_STATEMENTS = [
      owner_id INTEGER NOT NULL REFERENCES owners(id),
      payment_id INTEGER NOT NULL REFERENCES payments(id),
      offset_days INTEGER NOT NULL,
+     recipient TEXT NOT NULL DEFAULT 'owner',
+     kind TEXT NOT NULL DEFAULT 'reminder',
      status TEXT NOT NULL,
      provider TEXT NOT NULL DEFAULT 'dry_run',
      message TEXT NOT NULL,
      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-     UNIQUE(payment_id, offset_days)
+     UNIQUE(payment_id, offset_days, recipient, kind)
    )`,
 ];
 
@@ -366,14 +379,65 @@ async function addColumnIfMissing(table, column, ddl) {
   }
 }
 
+// v3: notifications_log needs recipient + kind columns AND a uniqueness
+// rule covering them — SQLite cannot alter a UNIQUE constraint in place,
+// so a pre-v3 table is rebuilt: every existing row is copied across and
+// marked recipient='owner', kind='reminder' (all pre-v3 rows are owner
+// reminder rows), preserving ids and history exactly. Idempotent: once
+// both columns exist this is a no-op.
+async function migrateNotificationsLogV3() {
+  const cols = await dbQuery("PRAGMA table_info(notifications_log)");
+  const hasRecipient = cols.some((c) => c.name === "recipient");
+  const hasKind = cols.some((c) => c.name === "kind");
+  if (hasRecipient && hasKind) return;
+  if (hasRecipient) {
+    await addColumnIfMissing("notifications_log", "kind",
+      "kind TEXT NOT NULL DEFAULT 'reminder'");
+    return;
+  }
+  await dbExecute("DROP TABLE IF EXISTS notifications_log_v3");
+  await dbExecute(
+    `CREATE TABLE notifications_log_v3(
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       owner_id INTEGER NOT NULL REFERENCES owners(id),
+       payment_id INTEGER NOT NULL REFERENCES payments(id),
+       offset_days INTEGER NOT NULL,
+       recipient TEXT NOT NULL DEFAULT 'owner',
+       kind TEXT NOT NULL DEFAULT 'reminder',
+       status TEXT NOT NULL,
+       provider TEXT NOT NULL DEFAULT 'dry_run',
+       message TEXT NOT NULL,
+       created_at TEXT NOT NULL DEFAULT (datetime('now')),
+       UNIQUE(payment_id, offset_days, recipient, kind)
+     )`);
+  await dbExecute(
+    `INSERT INTO notifications_log_v3
+       (id, owner_id, payment_id, offset_days, recipient, kind, status, provider, message, created_at)
+     SELECT id, owner_id, payment_id, offset_days, 'owner', 'reminder',
+            status, provider, message, created_at
+       FROM notifications_log`);
+  await dbExecute("DROP TABLE notifications_log");
+  await dbExecute("ALTER TABLE notifications_log_v3 RENAME TO notifications_log");
+}
+
 async function migrate() {
   for (const sql of SCHEMA_STATEMENTS) await dbExecute(sql);
   await addColumnIfMissing("rooms", "kost_id", "kost_id INTEGER REFERENCES kosts(id)");
   await addColumnIfMissing("owners", "reminder_offset_days",
     "reminder_offset_days INTEGER NOT NULL DEFAULT -1");
+  // v3 owner settings: tenant reminders on/off, tenant reminder offsets
+  // (comma-separated day offsets), and free-text payment instructions.
+  await addColumnIfMissing("owners", "tenant_reminders_enabled",
+    "tenant_reminders_enabled INTEGER NOT NULL DEFAULT 1");
+  await addColumnIfMissing("owners", "tenant_reminder_offsets",
+    "tenant_reminder_offsets TEXT NOT NULL DEFAULT '-3,-1'");
+  await addColumnIfMissing("owners", "payment_info",
+    "payment_info TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing("payments", "due_date", "due_date TEXT");
+  await addColumnIfMissing("payments", "paid_at", "paid_at TEXT");
   await addColumnIfMissing("notifications_log", "provider",
     "provider TEXT NOT NULL DEFAULT 'dry_run'");
+  await migrateNotificationsLogV3();
   // Backfill due_date for any legacy payment rows that predate the column.
   await dbExecute(
     `UPDATE payments
@@ -499,14 +563,141 @@ function buildOwnerMessage(row) {
   );
 }
 
+// A WhatsApp number is usable when, after normalization, it is an
+// Indonesian number: "62" followed by 8–13 digits.
+function isValidWaNumber(raw) {
+  return /^62\d{8,13}$/.test(normalizeWa(raw));
+}
+
+// Parse the owner's tenant-reminder offset list ("-3,-1") into an array of
+// unique integers in [-30, 30], ascending. Garbage entries are dropped.
+function parseTenantOffsets(raw) {
+  const out = [];
+  for (const part of String(raw == null ? "" : raw).split(",")) {
+    const n = parseInt(part.trim(), 10);
+    if (Number.isFinite(n) && n >= -30 && n <= 30 && !out.includes(n)) out.push(n);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+// Send one message through the active gateway (or dry-run log it), then
+// record it in notifications_log. `target` may be null/invalid, in which
+// case the notification is logged with status "skipped" and nothing is
+// sent. Returns the recorded status: sent | dry_run | failed | skipped.
+async function deliverNotification({ ownerId, paymentId, offsetDays, recipient, kind, target, message }) {
+  const provider = activeWaProvider();
+  let status;
+  if (!isValidWaNumber(target)) {
+    status = "skipped";
+    console.log("[notify:skipped] no valid WhatsApp number for payment " + paymentId +
+      " (" + recipient + "/" + kind + ")");
+  } else if (provider) {
+    try {
+      await sendWhatsApp(provider, target, message);
+      status = "sent";
+    } catch (err) {
+      console.error("[notify] " + provider + " send failed for payment " + paymentId +
+        " (" + recipient + "/" + kind + "): " + err.message);
+      status = "failed";
+    }
+  } else {
+    status = "dry_run";
+    console.log("[notify:dry-run] to " + recipient + " " + normalizeWa(target) +
+      " (payment " + paymentId + "):\n" + message);
+  }
+  await dbExecute(
+    `INSERT OR IGNORE INTO notifications_log
+       (owner_id, payment_id, offset_days, recipient, kind, status, provider, message)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [ownerId, paymentId, offsetDays, recipient, kind, status,
+     provider || "dry_run", message]);
+  return status;
+}
+
+function buildTenantMessage(row, offset) {
+  let timing;
+  if (offset < 0) timing = "akan jatuh tempo " + Math.abs(offset) + " hari lagi, pada " + dateLabel(row.due_date);
+  else if (offset === 0) timing = "jatuh tempo HARI INI, " + dateLabel(row.due_date);
+  else timing = "sudah jatuh tempo pada " + dateLabel(row.due_date) + " (" + offset + " hari yang lalu)";
+  let msg =
+    "Halo " + row.tenant_name + ", semoga sehat selalu.\n" +
+    "Ini pengingat pembayaran dari " + (row.kost_name || "Kost") +
+    (row.room_name ? " (" + row.room_name + ")" : "") + ".\n" +
+    "Tagihan sewa periode " + periodLabel(row.period) + " sebesar " + rp(row.amount) +
+    " " + timing + ".\n";
+  if (row.payment_info) msg += "Info pembayaran: " + row.payment_info + "\n";
+  msg += "Mohon pembayaran dilakukan tepat waktu. Terima kasih.\n" +
+    "— " + (row.kost_name || "Kost") + " via Kost Tracker";
+  return msg;
+}
+
+// Receipt number for a payment, e.g. payment 7 in period 2026-12 ->
+// "KW-202612-0007". Derived from payment id + period, so it is stable
+// across reprints and matches the printed kwitansi.
+function receiptNumber(paymentId, period) {
+  return "KW-" + String(period || "").replace("-", "") + "-" + String(paymentId).padStart(4, "0");
+}
+
+function buildReceiptMessage(row) {
+  return (
+    "*KWITANSI / BUKTI PEMBAYARAN*\n" +
+    "No: " + receiptNumber(row.payment_id, row.period) + "\n\n" +
+    "Kost: " + (row.kost_name || "Kost") + "\n" +
+    "Kamar: " + (row.room_name || "-") + "\n" +
+    "Penyewa: " + row.tenant_name + "\n" +
+    "Periode: " + periodLabel(row.period) + "\n" +
+    "Jumlah: " + rp(row.amount) + "\n" +
+    "Tanggal bayar: " + dateLabel(row.paid_at ? String(row.paid_at).slice(0, 10) : null) + "\n\n" +
+    "Status: *LUNAS*\n" +
+    "Terima kasih atas pembayaran Anda.\n" +
+    "— " + (row.kost_name || "Kost") + " via Kost Tracker"
+  );
+}
+
+// Send the WhatsApp receipt for a payment that has just been marked paid.
+// Exactly-once: a notifications_log row with recipient='tenant' and
+// kind='receipt' is the guard — un-marking and re-marking never resends.
+// Never throws: a gateway problem must not break the mark-paid flow.
+async function sendReceiptForPayment(paymentId) {
+  try {
+    const rows = await dbQuery(
+      `SELECT p.id AS payment_id, p.owner_id, p.period, p.amount, p.status, p.paid_at,
+              t.name AS tenant_name, t.whatsapp AS tenant_wa,
+              r.name AS room_name, k.name AS kost_name
+         FROM payments p
+         JOIN tenants t ON t.id = p.tenant_id
+         LEFT JOIN rooms r ON r.id = t.room_id
+         LEFT JOIN kosts k ON k.id = r.kost_id
+        WHERE p.id = ?`, [paymentId]);
+    if (!rows.length) return null;
+    const row = rows[0];
+    if (row.status !== "paid") return null;
+    const dup = await dbQuery(
+      "SELECT id FROM notifications_log WHERE payment_id = ? AND recipient = 'tenant' AND kind = 'receipt'",
+      [paymentId]);
+    if (dup.length) return null;
+    return await deliverNotification({
+      ownerId: row.owner_id, paymentId, offsetDays: 0,
+      recipient: "tenant", kind: "receipt",
+      target: row.tenant_wa, message: buildReceiptMessage(row),
+    });
+  } catch (err) {
+    console.error("[receipt] failed for payment " + paymentId + ": " + err.message);
+    return null;
+  }
+}
+
 // The daily check. `now` is injectable for testing.
 //   1. Generate any missing payments for the current month.
-//   2. Find unpaid payments where today == due_date + owner's reminder offset.
-//   3. Notify the OWNER on WhatsApp via the configured provider
-//      (or dry-run log when none is configured).
-//   4. Record every notification in notifications_log; the
-//      UNIQUE(payment_id, offset_days) guard means a payment is never
-//      notified twice for the same offset.
+//   2. OWNER alerts: unpaid payments where today == due_date + the
+//      owner's own reminder offset -> notify the owner.
+//   3. TENANT reminders (v3): unpaid payments of ACTIVE tenants where
+//      today == due_date + one of the owner's tenant-reminder offsets
+//      (and the owner has tenant reminders enabled) -> notify the tenant
+//      directly, including the owner's payment instructions when set.
+//   4. Every notification is recorded in notifications_log; the
+//      UNIQUE(payment_id, offset_days, recipient, kind) guard means the
+//      same message is never sent twice for the same payment.
 async function runDailyChecks(now = new Date()) {
   const today = isoDate(now);
   const period = today.slice(0, 7);
@@ -528,35 +719,64 @@ async function runDailyChecks(now = new Date()) {
   for (const row of rows) {
     if (addDaysISO(row.due_date, row.offset_days) !== today) continue;
     const dup = await dbQuery(
-      "SELECT id FROM notifications_log WHERE payment_id = ? AND offset_days = ?",
+      `SELECT id FROM notifications_log
+        WHERE payment_id = ? AND offset_days = ? AND recipient = 'owner' AND kind = 'reminder'`,
       [row.payment_id, row.offset_days]);
     if (dup.length) continue;
 
-    const message = buildOwnerMessage(row);
-    const provider = activeWaProvider();
-    let status;
-    if (provider) {
-      try {
-        await sendWhatsApp(provider, row.owner_wa, message);
-        status = "sent";
-      } catch (err) {
-        console.error("[notify] " + provider + " send failed for payment " + row.payment_id + ": " + err.message);
-        status = "failed";
-      }
-    } else {
-      status = "dry_run";
-      console.log("[notify:dry-run] to owner " + row.owner_wa + ":\n" + message);
-    }
-    await dbExecute(
-      `INSERT OR IGNORE INTO notifications_log (owner_id, payment_id, offset_days, status, provider, message)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [row.owner_id, row.payment_id, row.offset_days, status,
-       provider || "dry_run", message]);
+    const status = await deliverNotification({
+      ownerId: row.owner_id, paymentId: row.payment_id, offsetDays: row.offset_days,
+      recipient: "owner", kind: "reminder",
+      target: row.owner_wa, message: buildOwnerMessage(row),
+    });
     if (status === "sent") sent++;
     else if (status === "dry_run") dryRun++;
-    else failed++;
+    else if (status === "failed") failed++;
   }
-  const summary = { date: today, generated, sent, dryRun, failed };
+
+  // TENANT reminders: same unpaid payments, but only for ACTIVE tenants
+  // whose owner enabled tenant reminders. Each owner has their own list
+  // of tenant offsets (default H-3 and H-1).
+  const tenantRows = await dbQuery(
+    `SELECT p.id AS payment_id, p.amount, p.due_date, p.period,
+            o.id AS owner_id, o.tenant_reminder_offsets, o.payment_info,
+            t.name AS tenant_name, t.whatsapp AS tenant_wa,
+            r.name AS room_name, k.name AS kost_name
+       FROM payments p
+       JOIN owners o ON o.id = p.owner_id
+       JOIN tenants t ON t.id = p.tenant_id
+       LEFT JOIN rooms r ON r.id = t.room_id
+       LEFT JOIN kosts k ON k.id = r.kost_id
+      WHERE p.status = 'unpaid' AND p.due_date IS NOT NULL
+        AND t.active = 1 AND o.tenant_reminders_enabled = 1`);
+
+  let tSent = 0, tDryRun = 0, tFailed = 0, tSkipped = 0;
+  for (const row of tenantRows) {
+    const offsets = parseTenantOffsets(row.tenant_reminder_offsets);
+    for (const offset of offsets) {
+      if (addDaysISO(row.due_date, offset) !== today) continue;
+      const dup = await dbQuery(
+        `SELECT id FROM notifications_log
+          WHERE payment_id = ? AND offset_days = ? AND recipient = 'tenant' AND kind = 'reminder'`,
+        [row.payment_id, offset]);
+      if (dup.length) continue;
+
+      const status = await deliverNotification({
+        ownerId: row.owner_id, paymentId: row.payment_id, offsetDays: offset,
+        recipient: "tenant", kind: "reminder",
+        target: row.tenant_wa, message: buildTenantMessage(row, offset),
+      });
+      if (status === "sent") tSent++;
+      else if (status === "dry_run") tDryRun++;
+      else if (status === "failed") tFailed++;
+      else tSkipped++;
+    }
+  }
+
+  const summary = {
+    date: today, generated, sent, dryRun, failed,
+    tenantSent: tSent, tenantDryRun: tDryRun, tenantFailed: tFailed, tenantSkipped: tSkipped,
+  };
   console.log("[checks] " + JSON.stringify(summary));
   return summary;
 }
@@ -1068,7 +1288,8 @@ async function paymentsPage(session) {
     }
     const b = paymentBadge(p.pay_status, p.due_date, today);
     const actions = p.pay_status === "paid"
-      ? `<span class="muted">Dibayar ${p.paid_at ? esc(String(p.paid_at).slice(0, 10)) : ""}</span>`
+      ? `<span class="muted">Dibayar ${p.paid_at ? esc(dateLabel(String(p.paid_at).slice(0, 10))) : ""}</span>
+         <a class="btn secondary small" href="/payments/${p.id}/receipt" target="_blank" rel="noopener">Kwitansi</a>`
       : `<div style="margin-top:10px; display:flex; gap:8px; flex-wrap:wrap;">${unpaidActions(p, p.period)}</div>`;
     html += `
     <div class="item">
@@ -1087,34 +1308,128 @@ async function paymentsPage(session) {
     ${html || `<p class="muted">Belum ada data pembayaran. Tagihan bulan ini dibuat otomatis untuk setiap penyewa aktif yang punya kamar.</p>`}`);
 }
 
+// Printable kwitansi for one paid payment (owner-only). Standalone clean
+// document (not the app layout) so the browser's Print / "Save as PDF"
+// produces a proper receipt. Content mirrors the WhatsApp receipt.
+async function receiptPage(session, paymentId) {
+  const rows = await dbQuery(
+    `SELECT p.id AS payment_id, p.period, p.amount, p.status, p.paid_at,
+            o.name AS owner_name,
+            t.name AS tenant_name,
+            r.name AS room_name,
+            k.name AS kost_name, k.city AS kost_city, k.address AS kost_address
+       FROM payments p
+       JOIN owners o ON o.id = p.owner_id
+       JOIN tenants t ON t.id = p.tenant_id
+       LEFT JOIN rooms r ON r.id = t.room_id
+       LEFT JOIN kosts k ON k.id = r.kost_id
+      WHERE p.id = ? AND p.owner_id = ?`, [paymentId, session.uid]);
+  if (!rows.length || rows[0].status !== "paid") return null;
+  const p = rows[0];
+  const paidDate = p.paid_at ? dateLabel(String(p.paid_at).slice(0, 10)) : "-";
+  return `<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kwitansi ${esc(receiptNumber(p.payment_id, p.period))} — Kost Tracker</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", system-ui, sans-serif; margin: 0; background: #f3efe8; color: #222; }
+  .sheet { max-width: 640px; margin: 28px auto; background: #fff; padding: 36px 40px;
+           border: 1px solid #ddd; border-radius: 6px; }
+  .head { text-align: center; border-bottom: 3px double #333; padding-bottom: 14px; margin-bottom: 20px; }
+  .head h1 { margin: 0; font-size: 22px; letter-spacing: 1px; }
+  .head .kost { font-size: 17px; font-weight: 700; margin-top: 8px; }
+  .head .addr { font-size: 13px; color: #555; }
+  .head .no { font-size: 13px; color: #555; margin-top: 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 15px; }
+  td { padding: 7px 4px; vertical-align: top; }
+  td.k { width: 170px; color: #555; }
+  .amount { font-size: 21px; font-weight: 800; }
+  .stamp { display: inline-block; margin-top: 22px; padding: 7px 22px; border: 3px solid #178a50;
+           color: #178a50; font-weight: 800; font-size: 19px; letter-spacing: 3px;
+           border-radius: 6px; transform: rotate(-4deg); }
+  .foot { margin-top: 28px; font-size: 13px; color: #666; text-align: center; }
+  .actions { max-width: 640px; margin: 0 auto 30px; text-align: center; }
+  .actions button, .actions a { font-size: 14px; padding: 9px 16px; margin: 0 4px; cursor: pointer; }
+  @media print {
+    body { background: #fff; }
+    .sheet { margin: 0; border: none; border-radius: 0; }
+    .noprint { display: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="head">
+    <h1>KWITANSI / BUKTI PEMBAYARAN</h1>
+    <div class="kost">${esc(p.kost_name || "Kost")}</div>
+    ${p.kost_address || p.kost_city ? `<div class="addr">${esc([p.kost_address, p.kost_city].filter(Boolean).join(", "))}</div>` : ""}
+    <div class="no">No: ${esc(receiptNumber(p.payment_id, p.period))}</div>
+  </div>
+  <table>
+    <tr><td class="k">Penyewa</td><td><strong>${esc(p.tenant_name)}</strong></td></tr>
+    <tr><td class="k">Kamar</td><td>${esc(p.room_name || "-")}</td></tr>
+    <tr><td class="k">Periode</td><td>${esc(periodLabel(p.period))}</td></tr>
+    <tr><td class="k">Jumlah</td><td class="amount">${esc(rp(p.amount))}</td></tr>
+    <tr><td class="k">Tanggal bayar</td><td>${esc(paidDate)}</td></tr>
+  </table>
+  <div class="stamp">LUNAS</div>
+  <div class="foot">Terima kasih atas pembayaran Anda.<br>Diterima oleh: ${esc(p.owner_name)} — Kost Tracker</div>
+</div>
+<div class="actions noprint">
+  <button onclick="window.print()">Cetak / Simpan PDF</button>
+  <a href="/payments">Kembali ke Pembayaran</a>
+</div>
+</body>
+</html>`;
+}
+
 async function settingsPage(session, message) {
   const ownerId = session.uid;
   const [owner] = await dbQuery(
-    "SELECT name, whatsapp, reminder_offset_days FROM owners WHERE id = ?", [ownerId]);
+    `SELECT name, whatsapp, reminder_offset_days,
+            tenant_reminders_enabled, tenant_reminder_offsets, payment_info
+       FROM owners WHERE id = ?`, [ownerId]);
   const offset = owner ? owner.reminder_offset_days : -1;
+  const tenantOn = owner ? Number(owner.tenant_reminders_enabled) !== 0 : true;
+  const tenantOffsets = parseTenantOffsets(owner ? owner.tenant_reminder_offsets : "-3,-1");
+  const paymentInfo = owner ? (owner.payment_info || "") : "";
   const provider = activeWaProvider();
   const providerNote = provider
-    ? `<div class="okbox">Notifikasi WhatsApp otomatis: <b>AKTIF</b> via ${provider === "waha" ? "WAHA" : "Fonnte"}. Pesan pengingat akan dikirim ke nomor WhatsApp Anda (${esc(owner ? owner.whatsapp : "")}) sesuai pengaturan di bawah.</div>`
+    ? `<div class="okbox">Notifikasi WhatsApp otomatis: <b>AKTIF</b> via ${provider === "waha" ? "WAHA" : "Fonnte"}. Pesan pengingat dikirim ke nomor WhatsApp Anda (${esc(owner ? owner.whatsapp : "")}) dan — bila diaktifkan — langsung ke WhatsApp penyewa, sesuai pengaturan di bawah.</div>`
     : `<div class="error" style="background:#fdf0d0; color:#9a6a00;">Notifikasi WhatsApp otomatis: <b>mode kering (dry-run)</b>. Pesan pengingat hanya dicatat di log, belum terkirim, karena gateway WhatsApp belum diatur oleh admin. Pengaturan tempo di bawah tetap disimpan dan akan langsung berlaku saat gateway aktif.</div>`;
 
   const presetRadios = OFFSET_PRESETS.map((p) => `
     <label><input type="radio" name="preset" value="${p}" ${offset === p ? "checked" : ""}> ${offsetLabel(p)} — ${p < 0 ? Math.abs(p) + " hari sebelum jatuh tempo" : p === 0 ? "tepat di hari jatuh tempo" : p + " hari setelah jatuh tempo"}</label>`).join("");
   const isCustom = !OFFSET_PRESETS.includes(offset);
 
+  const tenantPresetBoxes = OFFSET_PRESETS.map((p) => `
+    <label><input type="checkbox" name="tenant_offset" value="${p}" ${tenantOffsets.includes(p) ? "checked" : ""}> ${offsetLabel(p)} — ${p < 0 ? Math.abs(p) + " hari sebelum jatuh tempo" : p === 0 ? "tepat di hari jatuh tempo" : p + " hari setelah jatuh tempo"}</label>`).join("");
+  const tenantCustom = tenantOffsets.filter((o) => !OFFSET_PRESETS.includes(o)).join(", ");
+
   const logs = await dbQuery(
-    `SELECT n.created_at, n.status, n.provider, n.offset_days, n.message, t.name AS tenant_name
+    `SELECT n.created_at, n.status, n.provider, n.offset_days, n.recipient, n.kind, n.message, t.name AS tenant_name
        FROM notifications_log n
        JOIN payments p ON p.id = n.payment_id
        JOIN tenants t ON t.id = p.tenant_id
       WHERE n.owner_id = ? ORDER BY n.id DESC LIMIT 10`, [ownerId]);
-  const logItems = logs.map((l) => `
+  const logItems = logs.map((l) => {
+    const what = l.kind === "receipt"
+      ? "Kwitansi ke penyewa"
+      : (l.recipient === "tenant" ? "Pengingat ke penyewa " : "Pengingat ke pemilik ") + offsetLabel(l.offset_days);
+    const statusLabel = l.status === "sent" ? "Terkirim" : l.status === "failed" ? "Gagal"
+      : l.status === "skipped" ? "Dilewati" : "Dry-run";
+    return `
     <div class="item">
       <div class="row">
-        <div><strong>${esc(l.tenant_name)}</strong> <span class="muted">• ${esc(String(l.created_at).slice(0, 16))} • pengingat ${offsetLabel(l.offset_days)}</span></div>
-        <span class="badge ${l.status === "sent" ? "paid" : l.status === "failed" ? "overdue" : "pending"}">${l.status === "sent" ? "Terkirim" : l.status === "failed" ? "Gagal" : "Dry-run"} • ${esc(l.provider)}</span>
+        <div><strong>${esc(l.tenant_name)}</strong> <span class="muted">• ${esc(String(l.created_at).slice(0, 16))} • ${esc(what)}</span></div>
+        <span class="badge ${l.status === "sent" ? "paid" : l.status === "failed" ? "overdue" : "pending"}">${statusLabel} • ${esc(l.provider)}</span>
       </div>
       <div class="logmsg">${esc(l.message)}</div>
-    </div>`).join("");
+    </div>`;
+  }).join("");
 
   return layout("Pengaturan", session, `
     <h2>Pengaturan Pengingat Otomatis</h2>
@@ -1129,9 +1444,21 @@ async function settingsPage(session, message) {
         </div>
         <label>Angka hari khusus (negatif = sebelum tempo, mis. -5 atau 2)</label>
         <input name="custom_offset" type="number" min="-30" max="30" value="${isCustom ? offset : ""}" placeholder="cth: -5">
+        <label style="margin-top:20px;">Pengingat langsung ke penyewa (WhatsApp)</label>
+        <div class="radios">
+          <label><input type="checkbox" name="tenant_reminders_enabled" value="1" ${tenantOn ? "checked" : ""}> Aktifkan pengingat otomatis ke WhatsApp penyewa</label>
+        </div>
+        <label>Kapan penyewa diingatkan? (boleh lebih dari satu)</label>
+        <div class="radios">
+          ${tenantPresetBoxes}
+        </div>
+        <label>Offset lain untuk penyewa (pisahkan dengan koma, mis. -5, 2)</label>
+        <input name="tenant_offsets_custom" type="text" value="${esc(tenantCustom)}" placeholder="cth: -5, 2">
+        <label>Info pembayaran (ditampilkan di pengingat penyewa)</label>
+        <textarea name="payment_info" rows="3" maxlength="500" placeholder="cth: Transfer BCA 1234567890 a.n. Budi, atau tunai ke penjaga kost.">${esc(paymentInfo)}</textarea>
         <p><button class="btn" type="submit">Simpan Pengaturan</button></p>
       </form>
-      <p class="muted">Saat ini: Anda diingatkan pada <b>${offsetLabel(offset)}</b> dari tanggal jatuh tempo setiap penyewa. Tagihan setiap bulan dibuat otomatis oleh sistem.</p>
+      <p class="muted">Saat ini: Anda diingatkan pada <b>${offsetLabel(offset)}</b> dari tanggal jatuh tempo setiap penyewa. Pengingat ke penyewa: <b>${tenantOn ? "AKTIF pada " + tenantOffsets.map(offsetLabel).join(", ") : "NONAKTIF"}</b>. Tagihan setiap bulan dibuat otomatis oleh sistem. Saat penyewa ditandai lunas, kwitansi WhatsApp otomatis terkirim ke penyewa (satu kali per tagihan).</p>
     </div>
     <h2>Log Notifikasi Terakhir</h2>
     ${logItems || `<p class="muted">Belum ada notifikasi tercatat.</p>`}`);
@@ -1228,6 +1555,12 @@ async function handleMarkPaid(req, res, session) {
        DO UPDATE SET status = 'paid', paid_at = datetime('now'),
                      amount = excluded.amount, due_date = excluded.due_date`,
       [session.uid, tenantId, period, rows[0].price || 0, dueDate]);
+    // v3: send the tenant their WhatsApp receipt (exactly once per
+    // payment — sendReceiptForPayment dedupes and never throws).
+    const pay = await dbQuery(
+      "SELECT id FROM payments WHERE tenant_id = ? AND period = ? AND owner_id = ?",
+      [tenantId, period, session.uid]);
+    if (pay.length) await sendReceiptForPayment(pay[0].id);
   }
   let back = "/";
   try {
@@ -1300,9 +1633,29 @@ async function handleSaveSettings(req, res, session) {
   }
   if (offset < -30) offset = -30;
   if (offset > 30) offset = 30;
-  await dbExecute("UPDATE owners SET reminder_offset_days = ? WHERE id = ?", [offset, session.uid]);
+
+  // v3 tenant-reminder settings: toggle, offset list (preset checkboxes +
+  // free comma-separated extras), and payment instructions.
+  const tenantEnabled = form.get("tenant_reminders_enabled") === "1" ? 1 : 0;
+  const picked = form.getAll("tenant_offset").map((v) => parseInt(v, 10));
+  const extras = parseTenantOffsets(form.get("tenant_offsets_custom") || "");
+  let tenantOffsets = [...new Set([...picked, ...extras])]
+    .filter((n) => Number.isFinite(n) && n >= -30 && n <= 30)
+    .sort((a, b) => a - b);
+  if (!tenantOffsets.length) tenantOffsets = [-3, -1];
+  const paymentInfo = (form.get("payment_info") || "").trim().slice(0, 500);
+
+  await dbExecute(
+    `UPDATE owners
+        SET reminder_offset_days = ?, tenant_reminders_enabled = ?,
+            tenant_reminder_offsets = ?, payment_info = ?
+      WHERE id = ?`,
+    [offset, tenantEnabled, tenantOffsets.join(","), paymentInfo, session.uid]);
   return sendHtml(res, 200, await settingsPage(session,
-    "Pengaturan disimpan. Pengingat akan dikirim pada " + offsetLabel(offset) + " dari tanggal jatuh tempo."));
+    "Pengaturan disimpan. Pengingat untuk Anda pada " + offsetLabel(offset) +
+    "; pengingat ke penyewa " + (tenantEnabled
+      ? "AKTIF pada " + tenantOffsets.map(offsetLabel).join(", ")
+      : "NONAKTIF") + "."));
 }
 
 async function handleCreateOwner(req, res, session) {
@@ -1399,6 +1752,12 @@ const server = http.createServer(async (req, res) => {
     if (path === "/tenants" && method === "POST") return await handleAddTenant(req, res, session);
     if (path === "/tenants/deactivate" && method === "POST") return await handleDeactivateTenant(req, res, session);
     if (path === "/payments" && method === "GET") return sendHtml(res, 200, await paymentsPage(session));
+    const receiptMatch = path.match(/^\/payments\/(\d+)\/receipt$/);
+    if (receiptMatch && method === "GET") {
+      const page = await receiptPage(session, parseInt(receiptMatch[1], 10));
+      if (page) return sendHtml(res, 200, page);
+      return redirect(res, "/payments");
+    }
     if (path === "/payments/mark" && method === "POST") return await handleMarkPaid(req, res, session);
     if (path === "/settings" && method === "GET") return sendHtml(res, 200, await settingsPage(session));
     if (path === "/settings" && method === "POST") return await handleSaveSettings(req, res, session);
@@ -1427,7 +1786,7 @@ function listenWithRetry(attemptsLeft) {
     }
   });
   server.listen(PORT, "0.0.0.0", () => {
-    console.log("Kost Tracker v2 listening on port " + PORT);
+    console.log("Kost Tracker v3 listening on port " + PORT);
   });
 }
 
@@ -1450,4 +1809,9 @@ if (require.main === module) {
   });
 }
 
-module.exports = { migrate, backfillDefaultKosts, ensurePaymentsForPeriod, runDailyChecks, activeWaProvider, server };
+module.exports = {
+  migrate, backfillDefaultKosts, ensurePaymentsForPeriod, runDailyChecks,
+  activeWaProvider, sendReceiptForPayment, buildTenantMessage,
+  buildReceiptMessage, receiptNumber, parseTenantOffsets, isValidWaNumber,
+  server,
+};
