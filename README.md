@@ -81,17 +81,19 @@ can also trigger it via `POST /internal/run-checks` with the
 node tests/run-all.js
 ```
 
-Four suites (118 checks) run the real app against a fake Turso pipeline
+Six suites (140 checks) run the real app against a fake Turso pipeline
 server backed by in-process SQLite plus a fake recording WAHA server:
 tenant reminders (offsets, dedupe, toggle, invalid numbers, inactive
 tenants, paid payments), receipts (exactly-once, un-pay + re-pay, the
 printable page), dry-run logging, the v1→v3 and v2→v3 migrations
 (including a fixture with the production data shape), owner alerts, the
 January rollover, render checks for the v3.1 design system and the
-v3.2 photographic backgrounds, and the v3.3 funnel (landing contract,
+v3.2 photographic backgrounds, the v3.3 funnel (landing contract,
 staged-contact form validation, honeypot, dedupe by number and by
 email, rate limit, admin approve/reject incl. the email-only flow, and
-login with the WhatsApped generated password).
+login with the WhatsApped generated password), and the v3.3.1 security
+patch (Secure cookie, login lockout/backoff, spoof-proof limiter key,
+global submission ceiling, admin-alert cap with summary batching).
 
 ## Database
 
@@ -102,6 +104,23 @@ to fx's Turso database **fx-main** (org `fx-studio`, Singapore) on
 
 ## Versions
 
+- **v3.3.1** (2026-12-08): security patch, no feature changes. The
+  session cookie gains the `Secure` flag. Login gains a per-account
+  guard keyed on the normalized WhatsApp number (never on IP headers):
+  5 consecutive failures lock the account for 5 minutes, doubling on
+  each further lockout up to 1 hour, and a successful login resets it;
+  numbers with no account throttle identically, so lockout behaviour
+  never reveals whether an account exists. The request-access limiter
+  now keys on the **right-most** `X-Forwarded-For` hop (the one the
+  proxy appended) instead of the client-supplied first hop — rotating
+  spoofed XFF values no longer bypass it — and a global ceiling of 50
+  submissions/hour across all clients was added. Admin WhatsApp alerts
+  for new access requests are capped at 5 individual messages per hour;
+  further requests are still recorded and are delivered as one summary
+  message when the window ends, so a flood cannot get the service
+  number banned. Owner-facing messages (tenant reminders, receipts,
+  approval logins) are not capped. Guard/limiter/alert state is
+  in-memory, consistent with the existing limiter.
 - **v3.3** (2026-12-07): public landing + "Minta Akses" funnel.
   Anonymous visitors get a landing page at `/` (hero photo, benefits, a
   "Cara Kerja" section with sample reminder/kwitansi visuals in the

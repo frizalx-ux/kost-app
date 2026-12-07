@@ -62,6 +62,24 @@
  *     can be forwarded manually. Email-only requests cannot be approved
  *     until the admin adds a WhatsApp number to the request.
  *
+ * v3.3.1 is a security patch (no feature or behavior changes):
+ *   - The session cookie gains the Secure flag (the host serves
+ *     HTTPS-only, so this is safe).
+ *   - Login gains a per-account guard: after 5 consecutive failures the
+ *     account locks for 5 minutes, doubling on each further lockout up
+ *     to 1 hour; a successful login resets it. Keyed on the normalized
+ *     WhatsApp number only — no IP headers — and numbers with no
+ *     account behave identically, so nothing leaks account existence.
+ *   - The request-access limiter no longer trusts the client-supplied
+ *     first X-Forwarded-For hop: the key is the right-most hop (the one
+ *     the proxy appended) or the socket address. A global ceiling of
+ *     50 submissions/hour across all clients is added.
+ *   - Admin WhatsApp alerts for new access requests are capped at 5
+ *     individual messages per hour; further requests in the window are
+ *     still recorded and are delivered as one summary message when the
+ *     window ends, so a flood cannot get the service number banned.
+ *     Owner-facing messages are not capped.
+ *
  * Env vars:
  *   SERVER_PORT or PORT (default 3000; SERVER_PORT is the host-assigned port, e.g. on Botkeep)
  *   TURSO_DATABASE_URL e.g. https://<db>-<org>.turso.io  (libsql:// also works)
@@ -341,7 +359,7 @@ function readSession(req) {
 
 function sessionCookie(value) {
   return "kost_session=" + encodeURIComponent(value) +
-    "; HttpOnly; Path=/; SameSite=Lax; Max-Age=" + Math.floor(SESSION_TTL_MS / 1000);
+    "; HttpOnly; Secure; Path=/; SameSite=Lax; Max-Age=" + Math.floor(SESSION_TTL_MS / 1000);
 }
 
 // ---------------------------------------------------------------------------
@@ -1224,27 +1242,41 @@ function takeFlash(token) {
   return Date.now() > entry.exp ? null : entry;
 }
 
-// Simple in-memory per-IP rate limit for the public form: at most
-// ACCESS_RATE_MAX submissions per rolling hour. The client IP is the
-// first X-Forwarded-For hop when present (the host sits behind a proxy),
-// else the socket address. Rate limiting only — never used for auth.
+// In-memory rate limits for the public form (v3.3.1):
+//  - per-client: at most ACCESS_RATE_MAX submissions per rolling hour.
+//    The client key is the RIGHT-MOST X-Forwarded-For hop — the address
+//    the proxy itself appended for the actual connection — never the
+//    first hop, which is client-supplied and freely spoofable (before
+//    v3.3.1 the first hop was used, so rotating fake XFF values bypassed
+//    the limit entirely). Without XFF, the socket address is used.
+//  - global: at most ACCESS_GLOBAL_MAX submissions per rolling hour
+//    across ALL clients, so a distributed flood still trips a ceiling.
+// Returns false when allowed, or "ip" / "global" naming the limit that
+// tripped. Rate limiting only — never used for auth.
 const ACCESS_RATE_MAX = 5;
+const ACCESS_GLOBAL_MAX = 50;
 const ACCESS_RATE_WINDOW_MS = 60 * 60 * 1000;
 const accessHits = new Map();
+let accessGlobalHits = [];
 function accessRateLimited(ip) {
   const now = Date.now();
+  accessGlobalHits = accessGlobalHits.filter((t) => now - t < ACCESS_RATE_WINDOW_MS);
+  if (accessGlobalHits.length >= ACCESS_GLOBAL_MAX) return "global";
   const arr = (accessHits.get(ip) || []).filter((t) => now - t < ACCESS_RATE_WINDOW_MS);
   if (arr.length >= ACCESS_RATE_MAX) {
     accessHits.set(ip, arr);
-    return true;
+    return "ip";
   }
   arr.push(now);
   accessHits.set(ip, arr);
+  accessGlobalHits.push(now);
   return false;
 }
 function clientIp(req) {
-  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
-  return xff || req.socket.remoteAddress || "unknown";
+  const hops = String(req.headers["x-forwarded-for"] || "")
+    .split(",").map((h) => h.trim()).filter(Boolean);
+  if (hops.length) return hops[hops.length - 1];
+  return req.socket.remoteAddress || "unknown";
 }
 
 function isValidEmail(raw) {
@@ -1266,27 +1298,100 @@ function generatePassword() {
 // notifications_log (that table is only for payment notifications), so
 // a gateway problem can never break a public submission. In dry-run
 // mode the notification is only logged.
+//
+// v3.3.1 cap: at most ADMIN_ALERT_MAX individual alerts per rolling
+// hour. Further requests in the window are STILL recorded in
+// access_requests exactly as before — only the WhatsApp alert is held —
+// and the held alerts go out as ONE summary message when the window
+// ends (a timer flushes them; flushAdminAlertSummary() can also be
+// called directly). This stops a flood of fake requests from making
+// the service number spam the admin, which could get that number
+// rate-limited or banned by WhatsApp and kill tenant reminders for
+// every owner. State is in memory, like the rate limiter above. Only
+// these admin alerts are capped — owner-facing messages (tenant
+// reminders, receipts, approval logins) are never affected.
+const ADMIN_ALERT_MAX = 5;
+const ADMIN_ALERT_WINDOW_MS = 60 * 60 * 1000;
+let adminAlertTimes = [];
+let adminAlertHeld = [];
+let adminAlertTimer = null;
+
+function buildAdminAccessMessage(row) {
+  const lines = [
+    "Permintaan akses Kost Tracker baru:",
+    "Nama: " + row.name,
+  ];
+  if (row.whatsapp) lines.push("WhatsApp: " + row.whatsapp);
+  if (row.email) lines.push("Email: " + row.email);
+  lines.push("Kota: " + row.city);
+  if (row.rooms_count) lines.push("Perkiraan kamar: " + row.rooms_count);
+  if (row.note) lines.push("Catatan: " + row.note);
+  lines.push("", "Tinjau & setujui: https://kost.fx-studio.web.id/admin/requests");
+  return lines.join("\n");
+}
+
+// Sends one admin message through the active provider, or logs it in
+// dry-run mode. Throws on gateway errors; callers handle them.
+async function deliverAdminMessage(message) {
+  const provider = activeWaProvider();
+  if (!provider) {
+    console.log("[access-request:dry-run] would notify admin:\n" + message);
+    return false;
+  }
+  await sendWhatsApp(provider, ADMIN_WHATSAPP, message);
+  return true;
+}
+
+async function flushAdminAlertSummary() {
+  if (!adminAlertHeld.length) return;
+  const held = adminAlertHeld;
+  adminAlertHeld = [];
+  if (adminAlertTimer) { clearTimeout(adminAlertTimer); adminAlertTimer = null; }
+  if (!ADMIN_WHATSAPP) return;
+  const lines = [
+    "Ringkasan permintaan akses Kost Tracker:",
+    held.length + " permintaan baru masuk dalam 1 jam terakhir. Notifikasi " +
+      "individualnya dibatasi agar nomor layanan tidak dianggap spam:",
+  ];
+  held.forEach((r, i) => {
+    const contact = r.whatsapp ? "WA " + r.whatsapp : (r.email ? "Email " + r.email : "-");
+    lines.push((i + 1) + ". " + r.name + " — " + contact + " (" + r.city + ")");
+  });
+  lines.push("", "Tinjau & setujui: https://kost.fx-studio.web.id/admin/requests");
+  try {
+    if (await deliverAdminMessage(lines.join("\n"))) {
+      console.log("[access-request] admin alert summary sent (" + held.length + " held)");
+    }
+  } catch (err) {
+    console.error("[access-request] admin alert summary failed: " + err.message);
+  }
+}
+
 async function notifyAdminAccessRequest(row) {
   try {
     if (!ADMIN_WHATSAPP) return;
-    const lines = [
-      "Permintaan akses Kost Tracker baru:",
-      "Nama: " + row.name,
-    ];
-    if (row.whatsapp) lines.push("WhatsApp: " + row.whatsapp);
-    if (row.email) lines.push("Email: " + row.email);
-    lines.push("Kota: " + row.city);
-    if (row.rooms_count) lines.push("Perkiraan kamar: " + row.rooms_count);
-    if (row.note) lines.push("Catatan: " + row.note);
-    lines.push("", "Tinjau & setujui: https://kost.fx-studio.web.id/admin/requests");
-    const message = lines.join("\n");
-    const provider = activeWaProvider();
-    if (!provider) {
-      console.log("[access-request:dry-run] would notify admin:\n" + message);
+    const now = Date.now();
+    adminAlertTimes = adminAlertTimes.filter((t) => now - t < ADMIN_ALERT_WINDOW_MS);
+    if (adminAlertTimes.length >= ADMIN_ALERT_MAX) {
+      adminAlertHeld.push({
+        name: row.name, whatsapp: row.whatsapp, email: row.email, city: row.city,
+      });
+      if (!adminAlertTimer) {
+        const waitMs = Math.max(1000, adminAlertTimes[0] + ADMIN_ALERT_WINDOW_MS - now);
+        adminAlertTimer = setTimeout(() => {
+          adminAlertTimer = null;
+          flushAdminAlertSummary().catch(() => {});
+        }, waitMs);
+        if (adminAlertTimer.unref) adminAlertTimer.unref();
+      }
+      console.log("[access-request] admin alert held by cap (" +
+        adminAlertHeld.length + " held this window)");
       return;
     }
-    await sendWhatsApp(provider, ADMIN_WHATSAPP, message);
-    console.log("[access-request] admin notified of request #" + row.id);
+    adminAlertTimes.push(now);
+    if (await deliverAdminMessage(buildAdminAccessMessage(row))) {
+      console.log("[access-request] admin notified of request #" + row.id);
+    }
   } catch (err) {
     console.error("[access-request] admin notification failed: " + err.message);
   }
@@ -1956,12 +2061,60 @@ async function adminPage(session, message) {
 // Route handlers
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// v3.3.1: per-account login guard. Failed logins are counted per
+// normalized WhatsApp number, in memory like the access-request limiter
+// (single process; a restart clearing the counters is acceptable).
+// After LOGIN_MAX_FAILS consecutive failures the account locks for
+// LOGIN_LOCK_BASE_MS, doubling on each further lockout up to
+// LOGIN_LOCK_MAX_MS; a successful login resets the counter and the
+// backoff level. No IP headers are involved — the lock follows the
+// account, not the network — and failures against numbers with no
+// account are counted identically, so the lockout behaviour never
+// reveals whether an account exists.
+// ---------------------------------------------------------------------------
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_LOCK_BASE_MS = 5 * 60 * 1000;
+const LOGIN_LOCK_MAX_MS = 60 * 60 * 1000;
+const loginGuards = new Map(); // whatsapp -> { fails, level, lockedUntil }
+
+function loginLockedMinutes(whatsapp) {
+  const g = loginGuards.get(whatsapp);
+  if (!g || !g.lockedUntil) return 0;
+  const ms = g.lockedUntil - Date.now();
+  return ms > 0 ? Math.ceil(ms / 60000) : 0;
+}
+
+function recordLoginFailure(whatsapp) {
+  const g = loginGuards.get(whatsapp) || { fails: 0, level: 0, lockedUntil: 0 };
+  g.fails += 1;
+  if (g.fails >= LOGIN_MAX_FAILS) {
+    const lockMs = Math.min(LOGIN_LOCK_BASE_MS * Math.pow(2, g.level), LOGIN_LOCK_MAX_MS);
+    g.lockedUntil = Date.now() + lockMs;
+    g.level += 1;
+    g.fails = 0;
+  }
+  loginGuards.set(whatsapp, g);
+}
+
+function resetLoginGuard(whatsapp) {
+  loginGuards.delete(whatsapp);
+}
+
 async function handleLogin(req, res) {
   const form = await readBody(req);
   const whatsapp = normalizeWa(form.get("whatsapp"));
   const password = form.get("password") || "";
 
+  const lockedMin = loginLockedMinutes(whatsapp);
+  if (lockedMin > 0) {
+    return sendHtml(res, 429, loginPage(
+      "Terlalu banyak percobaan login gagal. Akun dikunci sementara — coba lagi dalam " +
+      lockedMin + " menit."));
+  }
+
   if (ADMIN_WHATSAPP && whatsapp === ADMIN_WHATSAPP && password === ADMIN_PASSWORD) {
+    resetLoginGuard(whatsapp);
     const cookie = signSession({ uid: 0, role: "admin", name: "Admin", exp: Date.now() + SESSION_TTL_MS });
     res.writeHead(302, { Location: "/admin", "Set-Cookie": sessionCookie(cookie) });
     return res.end();
@@ -1970,10 +2123,12 @@ async function handleLogin(req, res) {
   const rows = await dbQuery("SELECT id, name, password_hash FROM owners WHERE whatsapp = ?", [whatsapp]);
   const owner = rows[0];
   if (owner && verifyPassword(password, owner.password_hash)) {
+    resetLoginGuard(whatsapp);
     const cookie = signSession({ uid: owner.id, role: "owner", name: owner.name, exp: Date.now() + SESSION_TTL_MS });
     res.writeHead(302, { Location: "/", "Set-Cookie": sessionCookie(cookie) });
     return res.end();
   }
+  recordLoginFailure(whatsapp);
   return sendHtml(res, 401, loginPage("Nomor WhatsApp atau kata sandi salah."));
 }
 
@@ -2133,15 +2288,19 @@ async function handleCreateOwner(req, res, session) {
 }
 
 // v3.3: public request-access submission. Protections, in order:
-// per-IP rate limit, honeypot (bots get a success-looking page but no
-// row and no notification), server-side validation, and dedupe (one
-// pending request per contact: the WhatsApp number when given, else
-// the email). The success page is identical whether the request is new
-// or a duplicate, so it never reveals if a contact is already known.
+// rate limit (per client key — the right-most X-Forwarded-For hop —
+// plus a global ceiling; v3.3.1), honeypot (bots get a success-looking
+// page but no row and no notification), server-side validation, and
+// dedupe (one pending request per contact: the WhatsApp number when
+// given, else the email). The success page is identical whether the
+// request is new or a duplicate, so it never reveals if a contact is
+// already known.
 async function handleRequestAccess(req, res) {
-  if (accessRateLimited(clientIp(req))) {
-    return sendHtml(res, 429, requestAccessPage(
-      "Terlalu banyak permintaan dari jaringan ini. Silakan coba lagi dalam beberapa saat."));
+  const limited = accessRateLimited(clientIp(req));
+  if (limited) {
+    return sendHtml(res, 429, requestAccessPage(limited === "global"
+      ? "Terlalu banyak permintaan saat ini. Silakan coba lagi dalam beberapa saat."
+      : "Terlalu banyak permintaan dari jaringan ini. Silakan coba lagi dalam beberapa saat."));
   }
   const form = await readBody(req);
 
@@ -2349,7 +2508,7 @@ const server = http.createServer(async (req, res) => {
     if (path === "/logout" && method === "POST") {
       res.writeHead(302, {
         Location: "/login",
-        "Set-Cookie": "kost_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0",
+        "Set-Cookie": "kost_session=; HttpOnly; Secure; Path=/; SameSite=Lax; Max-Age=0",
       });
       return res.end();
     }
@@ -2433,7 +2592,7 @@ function listenWithRetry(attemptsLeft) {
     }
   });
   server.listen(PORT, "0.0.0.0", () => {
-    console.log("Kost Tracker v3.3 listening on port " + PORT);
+    console.log("Kost Tracker v3.3.1 listening on port " + PORT);
   });
 }
 
@@ -2460,5 +2619,7 @@ module.exports = {
   migrate, backfillDefaultKosts, ensurePaymentsForPeriod, runDailyChecks,
   activeWaProvider, sendReceiptForPayment, buildTenantMessage,
   buildReceiptMessage, receiptNumber, parseTenantOffsets, isValidWaNumber,
+  clientIp, accessRateLimited, loginGuards, loginLockedMinutes,
+  flushAdminAlertSummary,
   server,
 };
