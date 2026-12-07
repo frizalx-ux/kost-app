@@ -21,6 +21,8 @@
  *   ADMIN_WHATSAPP     admin login (WhatsApp number)
  *   ADMIN_PASSWORD     admin password
  *   SESSION_SECRET     secret used to sign session cookies
+ *   (A .env file next to server.js is also read at startup, for hosts that
+ *   write env vars to .env instead of exporting them; real env vars win.)
  *   WA_PROVIDER        (optional) WhatsApp gateway for automatic owner
  *                      notifications: "waha" or "fonnte". Unset/other =
  *                      dry-run mode (messages are only logged, not sent).
@@ -35,6 +37,36 @@
 
 const http = require("http");
 const crypto = require("crypto");
+
+// Load a local .env file (if present) into process.env — some hosts
+// (Botkeep) write environment variables to a .env file in the app directory
+// instead of exporting them, and without this the app exits immediately on
+// its TURSO check below. Only fills variables that are not already set, so
+// real host environment variables always win. Zero dependencies.
+try {
+  const fs = require("fs");
+  const path = require("path");
+  const envPath = path.join(__dirname, ".env");
+  if (fs.existsSync(envPath)) {
+    for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+      let trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (trimmed.startsWith("export ")) trimmed = trimmed.slice(7).trim();
+      const eq = trimmed.indexOf("=");
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      let value = trimmed.slice(eq + 1).trim();
+      if (value.length >= 2 &&
+        ((value.startsWith('"') && value.endsWith('"')) ||
+         (value.startsWith("'") && value.endsWith("'")))) {
+        value = value.slice(1, -1);
+      }
+      if (key && !(key in process.env)) process.env[key] = value;
+    }
+  }
+} catch {
+  // No .env or unreadable — host environment variables still apply.
+}
 
 const PORT = parseInt(process.env.SERVER_PORT || process.env.PORT || "3000", 10);
 const DB_URL = (process.env.TURSO_DATABASE_URL || "").replace(/^libsql:\/\//, "https://").replace(/\/$/, "");
