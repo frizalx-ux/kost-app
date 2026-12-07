@@ -61,6 +61,33 @@ const { startFakeTurso, makeChecker } = require("./harness");
   const r3 = await app.sendReceiptForPayment(pay.id);
   check("receipt: unpaid payment sends nothing", r3 === null);
 
+  // ---- v3.3 funnel in dry-run mode -----------------------------------------
+  await new Promise((r) => app.server.listen(0, "127.0.0.1", r));
+  const base = "http://127.0.0.1:" + app.server.address().port;
+  let res = await fetch(base + "/", { redirect: "manual" });
+  const landBody = await res.text();
+  check("v3.3 dry-run: anonymous / serves the landing page",
+    res.status === 200 && landBody.includes("Minta Akses") && landBody.includes("Cara Kerja"),
+    "status=" + res.status);
+  const logBefore = Number(q("SELECT COUNT(*) AS n FROM notifications_log")[0].n);
+  res = await fetch(base + "/minta-akses", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      name: "Dry Prospek", whatsapp: "081234567899", email: "", city: "Depok",
+      rooms_count: "", note: "", website: "",
+    }).toString(),
+  });
+  const sbody = await res.text();
+  const reqs = q("SELECT * FROM access_requests");
+  check("v3.3 dry-run: submission succeeds, one pending row (admin notification logged, not sent)",
+    res.status === 200 && sbody.includes("Permintaanmu sudah kami terima") &&
+    reqs.length === 1 && reqs[0].status === "pending" && reqs[0].whatsapp === "6281234567899",
+    JSON.stringify(reqs));
+  check("v3.3 dry-run: funnel adds no notifications_log rows",
+    Number(q("SELECT COUNT(*) AS n FROM notifications_log")[0].n) === logBefore);
+  app.server.close();
+
   const result = summary();
   turso.close();
   process.exit(result.fail ? 1 : 0);

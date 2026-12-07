@@ -44,6 +44,24 @@
  * width: 100%, min-height 100vh/100dvh) so the backdrop spans the
  * whole viewport; the card keeps its centered max-width styling.
  *
+ * v3.3 adds a public funnel for prospective owners:
+ *   - Anonymous visitors get a landing page at / (hero photo, benefits,
+ *     "Cara Kerja" with sample reminder/kwitansi visuals, privacy line)
+ *     instead of a bare redirect to /login; logged-in users are
+ *     unaffected.
+ *   - /minta-akses: a request-access form with staged commitment — a
+ *     WhatsApp number OR an email is enough (both optional individually,
+ *     one required). Honeypot + per-IP rate limit + dedupe (one pending
+ *     request per contact). Each genuinely-new request WhatsApps the
+ *     admin instantly (fire-and-forget; never stored in
+ *     notifications_log).
+ *   - Admin page /admin/requests: approve creates the owner account via
+ *     the same code path as manual owner creation, with a generated
+ *     password that is WhatsApped to the new owner exactly once; if the
+ *     send fails, the password is flashed to the admin page once so it
+ *     can be forwarded manually. Email-only requests cannot be approved
+ *     until the admin adds a WhatsApp number to the request.
+ *
  * Env vars:
  *   SERVER_PORT or PORT (default 3000; SERVER_PORT is the host-assigned port, e.g. on Botkeep)
  *   TURSO_DATABASE_URL e.g. https://<db>-<org>.turso.io  (libsql:// also works)
@@ -388,6 +406,22 @@ const SCHEMA_STATEMENTS = [
      message TEXT NOT NULL,
      created_at TEXT NOT NULL DEFAULT (datetime('now')),
      UNIQUE(payment_id, offset_days, recipient, kind)
+   )`,
+  // v3.3: public request-access funnel. Contact is staged: a WhatsApp
+  // number OR an email is enough to ask, so whatsapp and email are both
+  // nullable (at least one is enforced by the form handler, not the DB).
+  `CREATE TABLE IF NOT EXISTS access_requests(
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     name TEXT NOT NULL,
+     whatsapp TEXT,
+     email TEXT,
+     city TEXT NOT NULL DEFAULT '',
+     rooms_count INTEGER,
+     note TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL DEFAULT 'pending',
+     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+     decided_at TEXT,
+     owner_id INTEGER REFERENCES owners(id)
    )`,
 ];
 
@@ -850,7 +884,7 @@ function layout(title, session, content) {
   const nav = session ? `
     <nav>
       ${session.role === "admin"
-        ? `<a href="/admin">Admin</a>`
+        ? `<a href="/admin">Admin</a><a href="/admin/requests">Permintaan Akses</a>`
         : `<a href="/">Dashboard</a><a href="/rooms">Kamar</a><a href="/tenants">Penyewa</a><a href="/payments">Pembayaran</a><a href="/settings">Pengaturan</a>`}
       <form method="post" action="/logout" class="inline"><button type="submit" class="linkbtn">Keluar (${esc(session.name)})</button></form>
     </nav>` : "";
@@ -1010,6 +1044,33 @@ ${FAVICON}
   .logmsg { white-space: pre-wrap; font-size: 13px; color: var(--ink-2); margin-top: 6px; line-height: 1.55; }
   .backlink { font-size: 13.5px; font-weight: 700; color: var(--green-dark); text-decoration: none; }
   .backlink:hover { text-decoration: underline; }
+  .authcard.wide { max-width: 600px; }
+  .landing-h { font-size: 21px; font-weight: 800; letter-spacing: -.01em; margin: 2px 0 4px; text-align: center; }
+  .benefits { list-style: none; margin: 16px 0 4px; padding: 0; text-align: left; }
+  .benefits li { position: relative; padding: 6px 0 6px 31px; font-size: 14.5px; color: var(--ink-2); }
+  .benefits li::before { content: "✓"; position: absolute; left: 1px; top: 6px; width: 20px; height: 20px;
+                         border-radius: 50%; background: #e2f3e9; color: #0b6b39; font-size: 12px;
+                         font-weight: 800; display: inline-flex; align-items: center; justify-content: center; }
+  .cta-row { display: flex; gap: 10px; margin-top: 20px; flex-wrap: wrap; }
+  .cta-row .btn { flex: 1 1 160px; }
+  .howto { margin-top: 28px; text-align: left; border-top: 1px solid var(--line-soft); padding-top: 20px; }
+  .howto h3 { font-size: 16px; margin: 0 0 10px; font-weight: 800; letter-spacing: -.01em; }
+  .steps { margin: 0 0 6px; padding-left: 20px; font-size: 14px; color: var(--ink-2); }
+  .steps li { margin: 6px 0; }
+  .steps b { color: var(--ink); }
+  .mocklabel { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase;
+               letter-spacing: .05em; margin: 16px 0 6px; }
+  .mockchat { background: #eee7d6; border-radius: 14px; padding: 12px; }
+  .mockbubble { background: #ffffff; border-radius: 4px 12px 12px 12px; padding: 10px 12px;
+                font-size: 13px; white-space: pre-wrap; line-height: 1.55; color: var(--ink);
+                box-shadow: 0 1px 1px rgba(93,64,28,.12); }
+  .mockreceipt { background: #fff; border: 1px dashed #ddd0ba; border-radius: 12px; padding: 14px 16px; font-size: 13.5px; }
+  .mockreceipt .rtitle { font-weight: 800; text-align: center; letter-spacing: .02em; margin-bottom: 8px; }
+  .mockreceipt .rrow { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; }
+  .mockreceipt .rrow span:first-child { color: var(--muted); }
+  .mockreceipt .lunas { color: #0b6b39; font-weight: 800; }
+  .privacy-note { font-size: 12.5px; color: var(--muted); text-align: center; margin: 14px 0 0; line-height: 1.55; }
+  .hp { position: absolute !important; left: -9999px !important; top: -9999px; width: 1px; height: 1px; opacity: 0; }
   a:focus-visible { outline: none; box-shadow: var(--ring); border-radius: 6px; }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
@@ -1042,7 +1103,266 @@ function loginPage(error) {
         <input name="password" type="password" autocomplete="current-password" required>
         <p style="margin:20px 0 0;"><button class="btn" type="submit" style="width:100%;">Masuk</button></p>
       </form>
+      <p class="muted" style="text-align:center; margin:18px 0 0;">Belum punya akun? <a class="backlink" href="/minta-akses">Minta akses</a></p>
     </div>`);
+}
+
+// ---------------------------------------------------------------------------
+// v3.3 public funnel: landing page + request-access form + admin handling
+// ---------------------------------------------------------------------------
+
+// Sample texts for the landing page's "Cara Kerja" mock visuals. These
+// mirror buildTenantMessage / buildReceiptMessage with sample data, so
+// what a prospect sees is exactly what the app sends.
+const SAMPLE_REMINDER_TEXT =
+  "Halo Andi, semoga sehat selalu.\n" +
+  "Ini pengingat pembayaran dari Kost Melati (Kamar 3).\n" +
+  "Tagihan sewa periode Januari 2027 sebesar Rp1.500.000 akan jatuh tempo 3 hari lagi, pada 17 Januari 2027.\n" +
+  "Info pembayaran: Transfer BCA 1234567890 a.n. Pemilik Kost\n" +
+  "Mohon pembayaran dilakukan tepat waktu. Terima kasih.\n" +
+  "— Kost Melati via Kost Tracker";
+
+function landingPage() {
+  return layout("Selamat Datang", null, `
+    <div class="authcard wide">
+      <div class="authhero">
+        <span class="brandmark">${BRAND_SVG}</span>
+        <h2>Kost Tracker</h2>
+        <p class="tagline">Kelola kost Anda dengan tenang — tagihan, pengingat, dan kwitansi berjalan otomatis.</p>
+      </div>
+      <p class="landing-h">Kelola kost tanpa drama tagihan.</p>
+      <ul class="benefits">
+        <li>Semua kost, kamar, dan penghuni dalam satu dashboard</li>
+        <li>Pengingat WhatsApp otomatis ke penghuni sebelum jatuh tempo</li>
+        <li>Kwitansi digital terkirim otomatis saat pembayaran lunas</li>
+        <li>Pantau okupansi dan pemasukan bulan ini sekilas</li>
+      </ul>
+      <div class="cta-row">
+        <a class="btn" href="/minta-akses">Minta Akses</a>
+        <a class="btn secondary" href="/login">Masuk</a>
+      </div>
+      <p class="privacy-note">Kontakmu hanya dipakai untuk menghubungimu soal akses. Tidak dibagikan ke pihak lain, dan tidak ada pesan promosi.</p>
+      <div class="howto">
+        <h3>Cara Kerja</h3>
+        <ol class="steps">
+          <li><b>Daftar kost &amp; kamar</b> — tambahkan kost, kamar, dan penghuni Anda sekali saja.</li>
+          <li><b>Pengingat otomatis ke penghuni</b> — penghuni menerima WhatsApp sebelum jatuh tempo; Anda cukup memantau.</li>
+          <li><b>Tandai lunas, kwitansi terkirim</b> — sekali klik, penghuni langsung menerima kwitansi digital.</li>
+        </ol>
+        <p class="mocklabel">Contoh pengingat WhatsApp ke penghuni</p>
+        <div class="mockchat"><div class="mockbubble">${esc(SAMPLE_REMINDER_TEXT)}</div></div>
+        <p class="mocklabel">Contoh kwitansi digital</p>
+        <div class="mockreceipt">
+          <div class="rtitle">KWITANSI / BUKTI PEMBAYARAN</div>
+          <div class="rrow"><span>No</span><b>KW-202701-0001</b></div>
+          <div class="rrow"><span>Kost</span><b>Kost Melati</b></div>
+          <div class="rrow"><span>Kamar</span><b>Kamar 3</b></div>
+          <div class="rrow"><span>Penyewa</span><b>Andi</b></div>
+          <div class="rrow"><span>Periode</span><b>Januari 2027</b></div>
+          <div class="rrow"><span>Jumlah</span><b>Rp1.500.000</b></div>
+          <div class="rrow"><span>Status</span><span class="lunas">LUNAS</span></div>
+        </div>
+      </div>
+    </div>`);
+}
+
+function requestAccessPage(error, values) {
+  const v = values || {};
+  return layout("Minta Akses", null, `
+    <div class="authcard wide">
+      <div class="authhero">
+        <span class="brandmark">${BRAND_SVG}</span>
+        <h2>Minta Akses</h2>
+        <p class="tagline">Ceritakan sedikit tentang kost Anda — kami akan menghubungimu untuk membuatkan akun.</p>
+      </div>
+      ${error ? `<div class="error">${esc(error)}</div>` : ""}
+      <form method="post" action="/minta-akses">
+        <label>Nama</label>
+        <input name="name" value="${esc(v.name || "")}" autocomplete="name" required>
+        <label>Nomor WhatsApp — untuk login &amp; pengiriman akses</label>
+        <input name="whatsapp" type="tel" inputmode="tel" placeholder="08xxxxxxxxxx" value="${esc(v.whatsapp || "")}" autocomplete="tel">
+        <label>Email — kalau belum mau berbagi nomor WhatsApp</label>
+        <input name="email" type="email" placeholder="nama@email.com" value="${esc(v.email || "")}" autocomplete="email">
+        <label>Kota</label>
+        <input name="city" value="${esc(v.city || "")}" autocomplete="address-level2" required>
+        <label>Perkiraan jumlah kamar <span class="muted">(opsional)</span></label>
+        <input name="rooms_count" type="number" min="1" max="100000" inputmode="numeric" value="${esc(v.rooms_count || "")}">
+        <label>Catatan <span class="muted">(opsional)</span></label>
+        <textarea name="note" rows="3" maxlength="300">${esc(v.note || "")}</textarea>
+        <div class="hp" aria-hidden="true"><label>Website<input name="website" tabindex="-1" autocomplete="off"></label></div>
+        <p style="margin:20px 0 0;"><button class="btn" type="submit" style="width:100%;">Kirim Permintaan</button></p>
+      </form>
+      <p class="privacy-note">Kontakmu hanya dipakai untuk menghubungimu soal akses dan membuat akun. Tidak dibagikan ke pihak lain, dan tidak ada pesan promosi.</p>
+      <p class="muted" style="text-align:center; margin:14px 0 0;">Sudah punya akun? <a class="backlink" href="/login">Masuk</a></p>
+    </div>`);
+}
+
+function requestAccessSuccessPage() {
+  return layout("Permintaan Terkirim", null, `
+    <div class="authcard">
+      <div class="authhero">
+        <span class="brandmark">${BRAND_SVG}</span>
+        <h2>Terima Kasih!</h2>
+      </div>
+      <div class="okbox">Terima kasih! Permintaanmu sudah kami terima. Kami akan menghubungimu melalui kontak yang kamu berikan untuk membuatkan akun.</div>
+      <p style="margin:16px 0 0;"><a class="btn secondary" href="/" style="width:100%;">Kembali ke Beranda</a></p>
+    </div>`);
+}
+
+// A short-lived, single-use flash message store for admin redirects
+// (used to show a generated password exactly once after an approval).
+const flashStore = new Map();
+function setFlash(payload) {
+  const token = crypto.randomBytes(16).toString("hex");
+  flashStore.set(token, { ...payload, exp: Date.now() + 10 * 60 * 1000 });
+  return token;
+}
+function takeFlash(token) {
+  const entry = flashStore.get(token);
+  if (!entry) return null;
+  flashStore.delete(token);
+  return Date.now() > entry.exp ? null : entry;
+}
+
+// Simple in-memory per-IP rate limit for the public form: at most
+// ACCESS_RATE_MAX submissions per rolling hour. The client IP is the
+// first X-Forwarded-For hop when present (the host sits behind a proxy),
+// else the socket address. Rate limiting only — never used for auth.
+const ACCESS_RATE_MAX = 5;
+const ACCESS_RATE_WINDOW_MS = 60 * 60 * 1000;
+const accessHits = new Map();
+function accessRateLimited(ip) {
+  const now = Date.now();
+  const arr = (accessHits.get(ip) || []).filter((t) => now - t < ACCESS_RATE_WINDOW_MS);
+  if (arr.length >= ACCESS_RATE_MAX) {
+    accessHits.set(ip, arr);
+    return true;
+  }
+  arr.push(now);
+  accessHits.set(ip, arr);
+  return false;
+}
+function clientIp(req) {
+  const xff = String(req.headers["x-forwarded-for"] || "").split(",")[0].trim();
+  return xff || req.socket.remoteAddress || "unknown";
+}
+
+function isValidEmail(raw) {
+  const e = String(raw || "").trim().toLowerCase();
+  return e.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e);
+}
+
+// Generated owner password: 12 chars from a readable alphabet with no
+// ambiguous characters (no 0/O, 1/l/I, o).
+const PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
+function generatePassword() {
+  let out = "";
+  for (let i = 0; i < 12; i++) out += PASSWORD_ALPHABET[crypto.randomInt(PASSWORD_ALPHABET.length)];
+  return out;
+}
+
+// Instant admin notification for a genuinely-new access request.
+// Fire-and-forget by contract: it NEVER throws and never touches
+// notifications_log (that table is only for payment notifications), so
+// a gateway problem can never break a public submission. In dry-run
+// mode the notification is only logged.
+async function notifyAdminAccessRequest(row) {
+  try {
+    if (!ADMIN_WHATSAPP) return;
+    const lines = [
+      "Permintaan akses Kost Tracker baru:",
+      "Nama: " + row.name,
+    ];
+    if (row.whatsapp) lines.push("WhatsApp: " + row.whatsapp);
+    if (row.email) lines.push("Email: " + row.email);
+    lines.push("Kota: " + row.city);
+    if (row.rooms_count) lines.push("Perkiraan kamar: " + row.rooms_count);
+    if (row.note) lines.push("Catatan: " + row.note);
+    lines.push("", "Tinjau & setujui: https://kost.fx-studio.web.id/admin/requests");
+    const message = lines.join("\n");
+    const provider = activeWaProvider();
+    if (!provider) {
+      console.log("[access-request:dry-run] would notify admin:\n" + message);
+      return;
+    }
+    await sendWhatsApp(provider, ADMIN_WHATSAPP, message);
+    console.log("[access-request] admin notified of request #" + row.id);
+  } catch (err) {
+    console.error("[access-request] admin notification failed: " + err.message);
+  }
+}
+
+// Welcome message sent to a freshly approved owner with their login.
+// NOTE: the app has no owner password-change feature, so the message
+// deliberately does not suggest changing the password.
+function buildWelcomeMessage(name, whatsapp, password) {
+  return (
+    "Halo " + name + ", selamat datang di Kost Tracker!\n" +
+    "Akun pemilik kost Anda sudah dibuat dan siap dipakai.\n\n" +
+    "Buka: https://kost.fx-studio.web.id\n" +
+    "Nomor WhatsApp (login): " + whatsapp + "\n" +
+    "Kata sandi: " + password + "\n\n" +
+    "Simpan kata sandi ini baik-baik. Selamat mencoba — semoga pengelolaan kost Anda makin ringan.\n" +
+    "— Kost Tracker"
+  );
+}
+
+async function adminRequestsPage(session, flash) {
+  const requests = await dbQuery("SELECT * FROM access_requests ORDER BY id DESC");
+  const statusBadge = (s) =>
+    s === "approved" ? `<span class="badge paid">Disetujui</span>`
+    : s === "rejected" ? `<span class="badge overdue">Ditolak</span>`
+    : `<span class="badge duesoon">Menunggu</span>`;
+  const items = requests.map((r) => {
+    const contacts = [
+      r.whatsapp ? "WA " + esc(r.whatsapp) : "",
+      r.email ? "Email " + esc(r.email) : "",
+    ].filter(Boolean).join(" • ");
+    const meta = [
+      esc(r.city || ""),
+      r.rooms_count ? r.rooms_count + " kamar" : "",
+      "masuk " + esc(String(r.created_at || "").slice(0, 10)),
+    ].filter(Boolean).join(" • ");
+    let actions = "";
+    if (r.status === "pending" && r.whatsapp) {
+      actions = `
+      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+        <form method="post" action="/admin/requests/approve" class="inline">
+          <input type="hidden" name="request_id" value="${r.id}">
+          <button class="btn small" type="submit">Setujui &amp; Buat Akun</button>
+        </form>
+        <form method="post" action="/admin/requests/reject" class="inline">
+          <input type="hidden" name="request_id" value="${r.id}">
+          <button class="btn secondary small" type="submit">Tolak</button>
+        </form>
+      </div>`;
+    } else if (r.status === "pending") {
+      actions = `
+      <p class="muted" style="margin:10px 0 6px;">Perlu nomor WhatsApp untuk membuat akun. Tambahkan setelah Anda menghubunginya via email:</p>
+      <form method="post" action="/admin/requests/whatsapp" style="display:flex; gap:8px; flex-wrap:wrap;">
+        <input type="hidden" name="request_id" value="${r.id}">
+        <input name="whatsapp" type="tel" inputmode="tel" placeholder="08xxxxxxxxxx" style="flex:1 1 180px; width:auto;" required>
+        <button class="btn secondary small" type="submit">Simpan Nomor</button>
+      </form>
+      <div style="margin-top:8px;">
+        <form method="post" action="/admin/requests/reject" class="inline">
+          <input type="hidden" name="request_id" value="${r.id}">
+          <button class="btn secondary small" type="submit">Tolak</button>
+        </form>
+      </div>`;
+    }
+    return `
+    <div class="item"><div class="row">
+      <div><strong>${esc(r.name)}</strong><br><span class="muted">${contacts}</span><br><span class="muted">${meta}</span>
+      ${r.note ? `<div class="logmsg">${esc(r.note)}</div>` : ""}</div>
+      ${statusBadge(r.status)}
+    </div>${actions}</div>`;
+  }).join("");
+  return layout("Permintaan Akses", session, `
+    <h2>Admin — Permintaan Akses</h2>
+    ${flash ? `<div class="${flash.type === "error" ? "error" : "okbox"}">${esc(flash.text)}</div>` : ""}
+    ${items || emptyState("Belum ada permintaan akses.")}
+    <p><a class="backlink" href="/admin">← Kembali ke Admin</a></p>`);
 }
 
 // Shared: unpaid-payment action buttons (WhatsApp reminder to tenant + mark paid).
@@ -1602,6 +1922,8 @@ async function adminPage(session, message) {
             (SELECT COUNT(*) FROM rooms r WHERE r.owner_id = o.id) AS room_count,
             (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id AND t.active = 1) AS tenant_count
        FROM owners o ORDER BY o.created_at`);
+  const pendingReq = await dbQuery(
+    "SELECT COUNT(*) AS n FROM access_requests WHERE status = 'pending'");
   const items = owners.map((o) => `
     <div class="item"><div class="row">
       <div><strong>${esc(o.name)}</strong><br><span class="muted">WA ${esc(o.whatsapp)} • pengingat ${offsetLabel(o.reminder_offset_days)}</span></div>
@@ -1613,6 +1935,8 @@ async function adminPage(session, message) {
     ${message ? `<div class="okbox">${esc(message)}</div>` : ""}
     <div class="item"><div class="row"><div>Gateway WhatsApp otomatis</div>
       <span class="badge ${provider ? "paid" : "pending"}">${provider ? "Aktif: " + provider : "Dry-run (belum diatur)"}</span></div></div>
+    <div class="item"><div class="row"><div>Permintaan akses menunggu: <strong>${Number(pendingReq[0].n)}</strong></div>
+      <a class="btn secondary small" href="/admin/requests">Lihat Permintaan</a></div></div>
     ${items || emptyState("Belum ada pemilik terdaftar.")}
     <h2>Buat Akun Pemilik</h2>
     <div class="formbox">
@@ -1808,6 +2132,177 @@ async function handleCreateOwner(req, res, session) {
   return sendHtml(res, 200, await adminPage(session, message));
 }
 
+// v3.3: public request-access submission. Protections, in order:
+// per-IP rate limit, honeypot (bots get a success-looking page but no
+// row and no notification), server-side validation, and dedupe (one
+// pending request per contact: the WhatsApp number when given, else
+// the email). The success page is identical whether the request is new
+// or a duplicate, so it never reveals if a contact is already known.
+async function handleRequestAccess(req, res) {
+  if (accessRateLimited(clientIp(req))) {
+    return sendHtml(res, 429, requestAccessPage(
+      "Terlalu banyak permintaan dari jaringan ini. Silakan coba lagi dalam beberapa saat."));
+  }
+  const form = await readBody(req);
+
+  if ((form.get("website") || "").trim() !== "") {
+    return sendHtml(res, 200, requestAccessSuccessPage());
+  }
+
+  const values = {
+    name: (form.get("name") || "").trim(),
+    whatsapp: (form.get("whatsapp") || "").trim(),
+    email: (form.get("email") || "").trim(),
+    city: (form.get("city") || "").trim(),
+    rooms_count: (form.get("rooms_count") || "").trim(),
+    note: (form.get("note") || "").trim(),
+  };
+
+  const waGiven = values.whatsapp !== "";
+  const emailGiven = values.email !== "";
+  const wa = waGiven ? normalizeWa(values.whatsapp) : null;
+  const waOk = waGiven && isValidWaNumber(values.whatsapp);
+  const email = emailGiven ? values.email.toLowerCase() : null;
+  const emailOk = emailGiven && isValidEmail(values.email);
+
+  let error = "";
+  if (values.name.length < 2 || values.name.length > 80) {
+    error = "Nama wajib diisi (2–80 karakter).";
+  } else if (!values.city || values.city.length > 80) {
+    error = "Kota wajib diisi.";
+  } else if (!waOk && !emailOk) {
+    if (waGiven) error = "Nomor WhatsApp tidak valid. Periksa kembali nomornya, atau gunakan email saja.";
+    else if (emailGiven) error = "Alamat email tidak valid. Periksa kembali, atau gunakan nomor WhatsApp.";
+    else error = "Isi nomor WhatsApp atau email, agar kami bisa menghubungimu.";
+  }
+  let roomsCount = null;
+  if (!error && values.rooms_count !== "") {
+    const n = parseInt(values.rooms_count, 10);
+    if (!Number.isFinite(n) || n < 1 || n > 100000 || String(n) !== values.rooms_count.replace(/^0+(?=\d)/, "")) {
+      error = "Perkiraan jumlah kamar tidak valid.";
+    } else {
+      roomsCount = n;
+    }
+  }
+  if (error) return sendHtml(res, 200, requestAccessPage(error, values));
+
+  const storedWa = waOk ? wa : null;
+  const storedEmail = emailOk ? email : null;
+
+  let existing = [];
+  if (storedWa) {
+    existing = await dbQuery(
+      "SELECT id FROM access_requests WHERE status = 'pending' AND whatsapp = ? LIMIT 1",
+      [storedWa]);
+  } else if (storedEmail) {
+    existing = await dbQuery(
+      "SELECT id FROM access_requests WHERE status = 'pending' AND lower(email) = ? LIMIT 1",
+      [storedEmail]);
+  }
+  if (existing.length) return sendHtml(res, 200, requestAccessSuccessPage());
+
+  const ins = await dbExecute(
+    `INSERT INTO access_requests (name, whatsapp, email, city, rooms_count, note)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [values.name, storedWa, storedEmail, values.city, roomsCount, values.note.slice(0, 300)]);
+  // Awaited but failure-proof: the notification can never fail the
+  // submission (notifyAdminAccessRequest swallows its own errors).
+  await notifyAdminAccessRequest({
+    id: Number(ins.lastId), name: values.name, whatsapp: storedWa,
+    email: storedEmail, city: values.city, rooms_count: roomsCount,
+    note: values.note.slice(0, 300),
+  });
+  return sendHtml(res, 200, requestAccessSuccessPage());
+}
+
+// v3.3: approve an access request. Reuses the exact owner-creation path
+// of handleCreateOwner (same INSERT + hashPassword storage), with a
+// generated password that is WhatsApped to the new owner exactly once.
+// Approving an already-decided request is a no-op. If the credential
+// WhatsApp cannot be sent (gateway down or dry-run), the approval still
+// succeeds and the password is flashed to the admin page once.
+async function handleApproveRequest(req, res) {
+  const form = await readBody(req);
+  const requestId = parseInt(form.get("request_id"), 10);
+  const rows = Number.isFinite(requestId)
+    ? await dbQuery("SELECT * FROM access_requests WHERE id = ?", [requestId])
+    : [];
+  const r = rows[0];
+  if (!r || r.status !== "pending") return redirect(res, "/admin/requests");
+  if (!r.whatsapp || !isValidWaNumber(r.whatsapp)) {
+    const token = setFlash({ type: "error",
+      text: "Permintaan dari " + r.name + " belum punya nomor WhatsApp yang valid — tambahkan dulu sebelum menyetujui." });
+    return redirect(res, "/admin/requests?k=" + token);
+  }
+
+  const existing = await dbQuery("SELECT id FROM owners WHERE whatsapp = ?", [r.whatsapp]);
+  if (existing.length) {
+    await dbExecute(
+      "UPDATE access_requests SET status = 'approved', decided_at = datetime('now'), owner_id = ? WHERE id = ?",
+      [existing[0].id, r.id]);
+    const token = setFlash({ type: "ok",
+      text: "Nomor " + r.whatsapp + " sudah memiliki akun pemilik. Permintaan ditandai sebagai disetujui." });
+    return redirect(res, "/admin/requests?k=" + token);
+  }
+
+  const password = generatePassword();
+  const ins = await dbExecute(
+    "INSERT INTO owners (name, whatsapp, password_hash) VALUES (?, ?, ?)",
+    [r.name, r.whatsapp, hashPassword(password)]);
+  const ownerId = Number(ins.lastId);
+  await dbExecute(
+    "UPDATE access_requests SET status = 'approved', decided_at = datetime('now'), owner_id = ? WHERE id = ?",
+    [ownerId, r.id]);
+
+  let sent = false;
+  const provider = activeWaProvider();
+  if (provider) {
+    try {
+      await sendWhatsApp(provider, r.whatsapp, buildWelcomeMessage(r.name, r.whatsapp, password));
+      sent = true;
+    } catch (err) {
+      console.error("[access-request] welcome WhatsApp failed for owner " + ownerId + ": " + err.message);
+    }
+  }
+  const token = sent
+    ? setFlash({ type: "ok",
+        text: "Akun untuk " + r.name + " berhasil dibuat. Kata sandi sudah terkirim via WhatsApp ke " + r.whatsapp + "." })
+    : setFlash({ type: "ok",
+        text: "Akun untuk " + r.name + " berhasil dibuat, tetapi kata sandi tidak terkirim via WhatsApp. Kata sandi: " +
+          password + " — sampaikan manual ke pemilik, halaman ini tidak akan menampilkannya lagi." });
+  return redirect(res, "/admin/requests?k=" + token);
+}
+
+// v3.3: reject an access request. Sends nothing.
+async function handleRejectRequest(req, res) {
+  const form = await readBody(req);
+  const requestId = parseInt(form.get("request_id"), 10);
+  if (Number.isFinite(requestId)) {
+    await dbExecute(
+      "UPDATE access_requests SET status = 'rejected', decided_at = datetime('now') WHERE id = ? AND status = 'pending'",
+      [requestId]);
+  }
+  return redirect(res, "/admin/requests");
+}
+
+// v3.3: admin adds a WhatsApp number to a pending (email-only) request,
+// after collecting it from the prospect out-of-band (e.g. by email).
+async function handleSetRequestWhatsapp(req, res) {
+  const form = await readBody(req);
+  const requestId = parseInt(form.get("request_id"), 10);
+  const wa = normalizeWa(form.get("whatsapp") || "");
+  let token;
+  if (Number.isFinite(requestId) && isValidWaNumber(wa)) {
+    await dbExecute(
+      "UPDATE access_requests SET whatsapp = ? WHERE id = ? AND status = 'pending'",
+      [wa, requestId]);
+    token = setFlash({ type: "ok", text: "Nomor WhatsApp " + wa + " tersimpan. Permintaan sekarang bisa disetujui." });
+  } else {
+    token = setFlash({ type: "error", text: "Nomor WhatsApp tidak valid — tidak ada perubahan." });
+  }
+  return redirect(res, "/admin/requests?k=" + token);
+}
+
 // Protected on-demand trigger for an external scheduler (e.g. cron-job.org).
 // Only exists when CRON_SECRET is set; constant-shape behavior otherwise.
 async function handleRunChecks(req, res) {
@@ -1860,11 +2355,32 @@ const server = http.createServer(async (req, res) => {
     }
 
     const session = readSession(req);
+
+    // v3.3 public funnel: anonymous visitors get the landing page at /
+    // (logged-in users fall through to their dashboard/admin exactly as
+    // before) and the request-access form is public by design.
+    if (path === "/" && method === "GET" && !session) {
+      return sendHtml(res, 200, landingPage());
+    }
+    if (path === "/minta-akses" && method === "GET") {
+      return sendHtml(res, 200, requestAccessPage());
+    }
+    if (path === "/minta-akses" && method === "POST") {
+      return await handleRequestAccess(req, res);
+    }
+
     if (!session) return redirect(res, "/login");
 
     if (session.role === "admin") {
       if (path === "/admin" && method === "GET") return sendHtml(res, 200, await adminPage(session));
       if (path === "/admin/owners" && method === "POST") return await handleCreateOwner(req, res, session);
+      if (path === "/admin/requests" && method === "GET") {
+        const flash = url.searchParams.get("k") ? takeFlash(url.searchParams.get("k")) : null;
+        return sendHtml(res, 200, await adminRequestsPage(session, flash));
+      }
+      if (path === "/admin/requests/approve" && method === "POST") return await handleApproveRequest(req, res);
+      if (path === "/admin/requests/reject" && method === "POST") return await handleRejectRequest(req, res);
+      if (path === "/admin/requests/whatsapp" && method === "POST") return await handleSetRequestWhatsapp(req, res);
       return redirect(res, "/admin");
     }
 
@@ -1917,7 +2433,7 @@ function listenWithRetry(attemptsLeft) {
     }
   });
   server.listen(PORT, "0.0.0.0", () => {
-    console.log("Kost Tracker v3.2.1 listening on port " + PORT);
+    console.log("Kost Tracker v3.3 listening on port " + PORT);
   });
 }
 

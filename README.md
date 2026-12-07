@@ -81,24 +81,48 @@ can also trigger it via `POST /internal/run-checks` with the
 node tests/run-all.js
 ```
 
-Four suites (79 checks) run the real app against a fake Turso pipeline
+Four suites (118 checks) run the real app against a fake Turso pipeline
 server backed by in-process SQLite plus a fake recording WAHA server:
 tenant reminders (offsets, dedupe, toggle, invalid numbers, inactive
 tenants, paid payments), receipts (exactly-once, un-pay + re-pay, the
 printable page), dry-run logging, the v1→v3 and v2→v3 migrations
 (including a fixture with the production data shape), owner alerts, the
-January rollover, and render checks for the v3.1 design system and the
-v3.2 photographic backgrounds.
+January rollover, render checks for the v3.1 design system and the
+v3.2 photographic backgrounds, and the v3.3 funnel (landing contract,
+staged-contact form validation, honeypot, dedupe by number and by
+email, rate limit, admin approve/reject incl. the email-only flow, and
+login with the WhatsApped generated password).
 
 ## Database
 
 Schema is in `schema.sql` (tables: `owners`, `kosts`, `rooms`, `tenants`,
-`payments`, `notifications_log`). It was first applied to fx's Turso
-database **fx-main** (org `fx-studio`, Singapore) on 2026-12-05; v2 and v3
-upgrade it automatically on boot.
+`payments`, `notifications_log`, `access_requests`). It was first applied
+to fx's Turso database **fx-main** (org `fx-studio`, Singapore) on
+2026-12-05; v2, v3 and v3.3 upgrade it automatically on boot.
 
 ## Versions
 
+- **v3.3** (2026-12-07): public landing + "Minta Akses" funnel.
+  Anonymous visitors get a landing page at `/` (hero photo, benefits, a
+  "Cara Kerja" section with sample reminder/kwitansi visuals in the
+  app's real message formats, and a privacy line) instead of a bare
+  redirect to `/login`; logged-in users are unaffected, and `/login`
+  links to the form. The form at `/minta-akses` uses staged commitment:
+  a WhatsApp number **or** an email is enough to ask (WhatsApp is
+  labelled as the login/access channel, email as the low-commitment
+  alternative), with a honeypot, a per-IP rate limit (5/hour), and
+  dedupe (one pending request per contact). Each genuinely-new request
+  WhatsApps the admin instantly — fire-and-forget, never written to
+  `notifications_log`. New table `access_requests` (nullable `whatsapp`
+  and `email`, `status` pending/approved/rejected, `decided_at`,
+  `owner_id`). The admin page `/admin/requests` lists requests
+  newest-first with status pills; approving reuses the manual
+  owner-creation path with a generated 12-character password that is
+  WhatsApped to the new owner exactly once — if the send fails, the
+  password is flashed to the admin page once for manual forwarding.
+  Email-only requests cannot be approved until the admin adds a
+  WhatsApp number to the request (collected out-of-band, e.g. by
+  email). Rejecting sends nothing.
 - **v3.2.1** (2026-12-07): login hero full-viewport fix (presentation
   only) — the hero photo is painted on `main.auth`, which inherited the
   generic `main` rule's `max-width: 880px; margin: 0 auto`, so on

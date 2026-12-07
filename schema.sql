@@ -9,6 +9,8 @@
 -- once to gain recipient/kind columns and a four-key uniqueness rule —
 -- existing rows are preserved and marked recipient='owner',
 -- kind='reminder' (all pre-v3 rows are owner reminders).
+-- v3.3: adds access_requests, the public request-access funnel table
+-- (created with CREATE TABLE IF NOT EXISTS like the rest).
 -- Originally applied to Turso database "fx-main" (org fx-studio) on
 -- 2026-12-05 (v1); v2 migration ran on first v2 boot, v3 on first v3 boot.
 
@@ -90,4 +92,23 @@ CREATE TABLE IF NOT EXISTS notifications_log(
     message TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(payment_id, offset_days, recipient, kind)
+);
+
+-- v3.3: public "Minta Akses" requests from prospective owners. Contact
+-- is staged — a WhatsApp number OR an email is enough — so both contact
+-- columns are nullable (the form handler enforces at least one valid
+-- contact). status: pending | approved | rejected; owner_id is set when
+-- an approval creates the owner account.
+CREATE TABLE IF NOT EXISTS access_requests(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    whatsapp TEXT,
+    email TEXT,
+    city TEXT NOT NULL DEFAULT '',
+    rooms_count INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    decided_at TEXT,
+    owner_id INTEGER REFERENCES owners(id)
 );

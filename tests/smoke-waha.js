@@ -273,6 +273,228 @@ function hashPw(pw) {
   check("rollover: owner alert (offset 0) fires on Jan 1",
     callsTo("6281100000002").length === owner2CallsBefore + 1);
 
+  // ---- v3.3 public landing + request-access funnel -------------------------
+  const postForm = (path, fields, opts = {}) => fetch(base + path, {
+    method: "POST", redirect: "manual",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      ...(opts.cookie ? { Cookie: opts.cookie } : {}),
+      ...(opts.ip ? { "X-Forwarded-For": opts.ip } : {}),
+    },
+    body: new URLSearchParams(fields).toString(),
+  });
+  const reqRows = () => q("SELECT * FROM access_requests ORDER BY id");
+  const adminCalls = () => callsTo("6281100000000");
+  const logCountBefore = Number(q("SELECT COUNT(*) AS n FROM notifications_log")[0].n);
+
+  res = await fetch(base + "/", { redirect: "manual" });
+  const landBody = await res.text();
+  check("v3.3 landing: anonymous / is 200 (no redirect to /login)",
+    res.status === 200, "status=" + res.status);
+  check("v3.3 landing: both CTAs present (Minta Akses + Masuk)",
+    landBody.includes('href="/minta-akses"') && landBody.includes('href="/login"'));
+  check("v3.3 landing: benefit copy present",
+    landBody.includes("satu dashboard") && landBody.includes("Pengingat WhatsApp otomatis") &&
+    landBody.includes("Kwitansi digital") && landBody.includes("okupansi"));
+  check("v3.3 landing: Cara Kerja + sample reminder/kwitansi + privacy line",
+    landBody.includes("Cara Kerja") && landBody.includes("Ini pengingat pembayaran dari Kost Melati") &&
+    landBody.includes("KWITANSI / BUKTI PEMBAYARAN") && landBody.includes("tidak ada pesan promosi"));
+  check("v3.3 landing: hero photo still full-bleed on the wide card",
+    landBody.includes("main.auth { max-width: none;") && jpegUris(landBody).length === 1 &&
+    landBody.includes('class="authcard wide"'));
+
+  res = await fetch(base + "/login");
+  const loginBody2 = await res.text();
+  check("v3.3 login: 'Belum punya akun? Minta akses' link to the form",
+    loginBody2.includes("Belum punya akun?") && loginBody2.includes('href="/minta-akses"'));
+
+  res = await fetch(base + "/minta-akses");
+  const formBody = await res.text();
+  check("v3.3 form: fields + staged-contact labels + honeypot + privacy microcopy",
+    res.status === 200 && formBody.includes('name="name"') && formBody.includes('name="whatsapp"') &&
+    formBody.includes('name="email"') && formBody.includes('name="city"') &&
+    formBody.includes('name="website"') && formBody.includes("untuk login") &&
+    formBody.includes("belum mau berbagi nomor WhatsApp") &&
+    formBody.includes("Tidak dibagikan ke pihak lain"));
+
+  // Valid WhatsApp submission (IP group A: 4 attempts, under the limit).
+  const IP_A = "203.0.113.10";
+  const adminBefore = adminCalls().length;
+  res = await postForm("/minta-akses",
+    { name: "Calon Owner", whatsapp: "081299988877", email: "", city: "Depok", rooms_count: "12", note: "", website: "" },
+    { ip: IP_A });
+  const okBody = await res.text();
+  check("v3.3 submit: valid WA request -> friendly success page",
+    res.status === 200 && okBody.includes("Permintaanmu sudah kami terima"));
+  check("v3.3 submit: exactly one pending row, WA normalized, rooms stored",
+    reqRows().length === 1 && reqRows()[0].status === "pending" &&
+    reqRows()[0].whatsapp === "6281299988877" && reqRows()[0].city === "Depok" &&
+    Number(reqRows()[0].rooms_count) === 12, JSON.stringify(reqRows()));
+  check("v3.3 submit: exactly one admin notification with name/number/city",
+    adminCalls().length === adminBefore + 1 &&
+    adminCalls()[adminCalls().length - 1].text.includes("Calon Owner") &&
+    adminCalls()[adminCalls().length - 1].text.includes("6281299988877") &&
+    adminCalls()[adminCalls().length - 1].text.includes("Depok"));
+
+  res = await postForm("/minta-akses",
+    { name: "Nama Lain", whatsapp: "+62 812-9998-8877", email: "", city: "Jakarta", rooms_count: "", note: "", website: "" },
+    { ip: IP_A });
+  const dupBody = await res.text();
+  check("v3.3 dedupe: duplicate pending number -> same success, no new row, no 2nd notification",
+    res.status === 200 && dupBody.includes("Permintaanmu sudah kami terima") &&
+    reqRows().length === 1 && adminCalls().length === adminBefore + 1);
+
+  res = await postForm("/minta-akses",
+    { name: "Bot Spam", whatsapp: "081200000001", email: "", city: "Botcity", rooms_count: "", note: "", website: "http://spam.example" },
+    { ip: IP_A });
+  const hpBody = await res.text();
+  check("v3.3 honeypot: success-looking response, zero rows, no notification",
+    res.status === 200 && hpBody.includes("Permintaanmu sudah kami terima") &&
+    reqRows().length === 1 && adminCalls().length === adminBefore + 1);
+
+  res = await postForm("/minta-akses",
+    { name: "Nomor Salah", whatsapp: "12345", email: "", city: "Depok", rooms_count: "", note: "", website: "" },
+    { ip: IP_A });
+  const invBody = await res.text();
+  check("v3.3 validation: invalid WA and no email -> friendly error, no row",
+    res.status === 200 && invBody.includes("Nomor WhatsApp tidak valid") && reqRows().length === 1);
+
+  // Email-only submission (IP group B).
+  const IP_B = "203.0.113.11";
+  res = await postForm("/minta-akses",
+    { name: "Email Saja", whatsapp: "", email: "Prospek@Example.com", city: "Bogor", rooms_count: "", note: "tanya dulu", website: "" },
+    { ip: IP_B });
+  await res.text();
+  check("v3.3 email-only: row created with NULL whatsapp and lowercased email",
+    res.status === 200 && reqRows().length === 2 &&
+    reqRows()[1].whatsapp === null && reqRows()[1].email === "prospek@example.com",
+    JSON.stringify(reqRows()));
+  check("v3.3 email-only: admin notification includes the email",
+    adminCalls().length === adminBefore + 2 &&
+    adminCalls()[adminCalls().length - 1].text.includes("prospek@example.com"));
+
+  res = await postForm("/minta-akses",
+    { name: "Tanpa Kontak", whatsapp: "", email: "", city: "Depok", rooms_count: "", note: "", website: "" },
+    { ip: IP_B });
+  const ncBody = await res.text();
+  check("v3.3 validation: both contacts empty -> error, no row",
+    res.status === 200 && ncBody.includes("Isi nomor WhatsApp atau email") && reqRows().length === 2);
+
+  res = await postForm("/minta-akses",
+    { name: "Email Saja Lagi", whatsapp: "", email: "prospek@example.com", city: "Bogor", rooms_count: "", note: "", website: "" },
+    { ip: IP_B });
+  await res.text();
+  check("v3.3 dedupe by email: no new row, no new notification",
+    res.status === 200 && reqRows().length === 2 && adminCalls().length === adminBefore + 2);
+
+  // Rate limit: 5 valid submissions from one IP pass, the 6th is blocked.
+  const IP_C = "203.0.113.77";
+  let burstOk = 0;
+  for (let i = 0; i < 5; i++) {
+    const r = await postForm("/minta-akses",
+      { name: "Burst " + i, whatsapp: "0813555000" + (10 + i), email: "", city: "Depok", rooms_count: "", note: "", website: "" },
+      { ip: IP_C });
+    if (r.status === 200) burstOk++;
+    await r.text();
+  }
+  check("v3.3 rate limit: first 5 submissions from one IP accepted",
+    burstOk === 5 && reqRows().length === 7, "rows=" + reqRows().length);
+  res = await postForm("/minta-akses",
+    { name: "Burst Keenam", whatsapp: "081355500099", email: "", city: "Depok", rooms_count: "", note: "", website: "" },
+    { ip: IP_C });
+  await res.text();
+  check("v3.3 rate limit: 6th rapid submission blocked (429), no row created",
+    res.status === 429 && reqRows().length === 7, "status=" + res.status);
+
+  // Admin gating + listing.
+  res = await fetch(base + "/admin/requests", { redirect: "manual" });
+  check("v3.3 admin: requests page anonymous -> redirect to /login",
+    res.status === 302 && (res.headers.get("location") || "") === "/login");
+  res = await fetch(base + "/admin/requests", { headers: { Cookie: cookie }, redirect: "manual" });
+  check("v3.3 admin: requests page not visible to a non-admin owner",
+    res.status !== 200, "status=" + res.status);
+  const adminLogin = await fetch(base + "/login", {
+    method: "POST", redirect: "manual",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ whatsapp: "081100000000", password: "adminpw" }).toString(),
+  });
+  const adminCookie = (adminLogin.headers.getSetCookie()[0] || "").split(";")[0];
+  check("v3.3 admin: admin login works", adminLogin.status === 302 && adminCookie.startsWith("kost_session="));
+  res = await fetch(base + "/admin/requests", { headers: { Cookie: adminCookie } });
+  const abody = await res.text();
+  check("v3.3 admin: requests listed with contacts + status pills",
+    res.status === 200 && abody.includes("Calon Owner") && abody.includes("Email Saja") &&
+    abody.includes("prospek@example.com") && abody.includes("Menunggu") &&
+    abody.includes("Perlu nomor WhatsApp untuk membuat akun"));
+
+  // Approve is blocked for the email-only request.
+  const emailReq = reqRows().find((r) => r.email === "prospek@example.com");
+  res = await postForm("/admin/requests/approve", { request_id: String(emailReq.id) }, { cookie: adminCookie });
+  const emailReqAfter = q("SELECT * FROM access_requests WHERE id = ?", emailReq.id)[0];
+  check("v3.3 approve blocked: email-only request stays pending, no owner created",
+    res.status === 302 && emailReqAfter.status === "pending" &&
+    Number(q("SELECT COUNT(*) AS n FROM owners WHERE name = 'Email Saja'")[0].n) === 0);
+
+  // Admin adds the WA number; then approve completes the full flow.
+  res = await postForm("/admin/requests/whatsapp",
+    { request_id: String(emailReq.id), whatsapp: "081377766655" }, { cookie: adminCookie });
+  const emailReq2 = q("SELECT * FROM access_requests WHERE id = ?", emailReq.id)[0];
+  check("v3.3 admin adds WA: number saved (normalized) on the request",
+    res.status === 302 && emailReq2.whatsapp === "6281377766655", JSON.stringify(emailReq2));
+  res = await postForm("/admin/requests/approve", { request_id: String(emailReq.id) }, { cookie: adminCookie });
+  const emailReqFinal = q("SELECT * FROM access_requests WHERE id = ?", emailReq.id)[0];
+  check("v3.3 approve after WA added: approved + owner linked + exactly one credential WhatsApp",
+    res.status === 302 && emailReqFinal.status === "approved" && !!emailReqFinal.owner_id &&
+    callsTo("6281377766655").length === 1 &&
+    callsTo("6281377766655")[0].text.includes("Kata sandi:"));
+
+  // Approve the WA-first request: owner created, can log in with the
+  // WhatsApped password; second approve is a no-op.
+  const waReq = reqRows().find((r) => r.whatsapp === "6281299988877");
+  const ownersBefore = Number(q("SELECT COUNT(*) AS n FROM owners")[0].n);
+  res = await postForm("/admin/requests/approve", { request_id: String(waReq.id) }, { cookie: adminCookie });
+  const approveLoc = res.headers.get("location") || "";
+  const waReqAfter = q("SELECT * FROM access_requests WHERE id = ?", waReq.id)[0];
+  const newOwner = q("SELECT * FROM owners WHERE whatsapp = '6281299988877'")[0];
+  check("v3.3 approve: owner created once, request approved with owner_id",
+    res.status === 302 && waReqAfter.status === "approved" && !!newOwner &&
+    Number(waReqAfter.owner_id) === Number(newOwner.id) &&
+    Number(q("SELECT COUNT(*) AS n FROM owners")[0].n) === ownersBefore + 1);
+  const welcomeCalls = callsTo("6281299988877");
+  check("v3.3 approve: exactly one credential WhatsApp with URL + password",
+    welcomeCalls.length === 1 && welcomeCalls[0].text.includes("selamat datang di Kost Tracker") &&
+    welcomeCalls[0].text.includes("https://kost.fx-studio.web.id") &&
+    welcomeCalls[0].text.includes("Kata sandi:"));
+  res = await fetch(base + approveLoc, { headers: { Cookie: adminCookie } });
+  const flashBody = await res.text();
+  check("v3.3 approve: flash confirms the password was sent via WhatsApp",
+    flashBody.includes("sudah terkirim via WhatsApp"));
+  const pwMatch = welcomeCalls.length ? welcomeCalls[0].text.match(/Kata sandi: (\S+)/) : null;
+  const newLogin = await fetch(base + "/login", {
+    method: "POST", redirect: "manual",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ whatsapp: "081299988877", password: pwMatch ? pwMatch[1] : "" }).toString(),
+  });
+  check("v3.3 approve: new owner can log in with the WhatsApped password",
+    !!pwMatch && newLogin.status === 302 &&
+    (newLogin.headers.getSetCookie()[0] || "").startsWith("kost_session="));
+  res = await postForm("/admin/requests/approve", { request_id: String(waReq.id) }, { cookie: adminCookie });
+  check("v3.3 approve twice: no duplicate owner, no second WhatsApp",
+    res.status === 302 &&
+    Number(q("SELECT COUNT(*) AS n FROM owners WHERE whatsapp = '6281299988877'")[0].n) === 1 &&
+    callsTo("6281299988877").length === 1);
+
+  // Reject: status flips, nothing is sent.
+  const burstReq = reqRows().find((r) => r.name === "Burst 0");
+  res = await postForm("/admin/requests/reject", { request_id: String(burstReq.id) }, { cookie: adminCookie });
+  const burstAfter = q("SELECT * FROM access_requests WHERE id = ?", burstReq.id)[0];
+  check("v3.3 reject: status rejected, decided_at set, no WhatsApp to the prospect",
+    res.status === 302 && burstAfter.status === "rejected" && !!burstAfter.decided_at &&
+    callsTo("6281355500010").length === 0);
+
+  check("v3.3: funnel activity adds no notifications_log rows",
+    Number(q("SELECT COUNT(*) AS n FROM notifications_log")[0].n) === logCountBefore);
+
   const result = summary();
   app.server.close();
   turso.close();

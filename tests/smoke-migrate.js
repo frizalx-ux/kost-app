@@ -122,6 +122,14 @@ CREATE TABLE notifications_log(
     owners.length === 3 && owners.every((o) =>
       Number(o.tenant_reminders_enabled) === 1 && o.tenant_reminder_offsets === "-3,-1" && o.payment_info === ""));
 
+  // ---- v3.3: access_requests appears additively, data untouched -------------
+  const arCols = q("PRAGMA table_info(access_requests)").map((c) => c.name);
+  check("v3.3: access_requests created (whatsapp + email + status + owner_id columns)",
+    arCols.includes("whatsapp") && arCols.includes("email") && arCols.includes("status") &&
+    arCols.includes("owner_id"), arCols.join(","));
+  check("v3.3: access_requests starts empty, production rows untouched",
+    count("access_requests") === 0 && count("owners") === 3 && count("payments") === 1);
+
   await app.migrate();
   const after2 = { owners: count("owners"), kosts: count("kosts"), rooms: count("rooms"),
     tenants: count("tenants"), payments: count("payments"), log: count("notifications_log") };
