@@ -3,7 +3,8 @@
 // sets its own env before loading server.js) and aggregates results.
 const { spawnSync } = require("child_process");
 const suites = ["smoke-waha.js", "smoke-dryrun.js", "smoke-migrate.js", "smoke-v1.js",
-  "smoke-security.js", "smoke-security-global.js"];
+  "smoke-security.js", "smoke-security-global.js",
+  "smoke-security-v332.js", "smoke-security-admin.js"];
 let failed = 0;
 for (const suite of suites) {
   console.log("\n=== " + suite + " ===");

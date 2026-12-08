@@ -80,6 +80,24 @@
  *     window ends, so a flood cannot get the service number banned.
  *     Owner-facing messages are not capped.
  *
+ * v3.3.2 is a security patch (no feature or behavior changes):
+ *   - The mark-paid handler no longer trusts the Referer pathname as
+ *     its redirect target: a protocol-relative pathname ("//evil.com")
+ *     satisfied the old startsWith("/") check and became an open
+ *     redirect. Only the pages the form is actually posted from are
+ *     honoured now ("/", "/payments", "/kost/<id>"); anything else
+ *     falls back to "/".
+ *   - The request-access limiter's per-client map is now bounded:
+ *     keys whose hits all fall outside the window are swept, the map
+ *     is capped at 1000 keys (the global ceiling still applies when
+ *     the map is full), and the client key is truncated to 64 chars,
+ *     so distinct-header floods cannot grow memory without limit.
+ *   - The admin login branch fails closed: it can only match when a
+ *     non-empty ADMIN_PASSWORD is configured, so a deployment missing
+ *     that variable no longer accepts an empty password as admin. A
+ *     startup warning flags the misconfiguration; owner logins are
+ *     unaffected.
+ *
  * Env vars:
  *   SERVER_PORT or PORT (default 3000; SERVER_PORT is the host-assigned port, e.g. on Botkeep)
  *   TURSO_DATABASE_URL e.g. https://<db>-<org>.turso.io  (libsql:// also works)
@@ -152,6 +170,14 @@ const CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly tick; the check itself is da
 if (!DB_URL || !DB_TOKEN) {
   console.error("TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be set");
   process.exit(1);
+}
+
+// v3.3.2: warn (but still start — owner logins must keep working)
+// when the admin account is half-configured: with no ADMIN_PASSWORD
+// the admin login branch can never match (fail-closed).
+if (ADMIN_WHATSAPP && !ADMIN_PASSWORD) {
+  console.warn("WARNING: ADMIN_WHATSAPP is set but ADMIN_PASSWORD is empty — " +
+    "admin login is disabled until ADMIN_PASSWORD is configured.");
 }
 
 // Accent colors an owner can pick for a kost (validated server-side).
@@ -1256,27 +1282,49 @@ function takeFlash(token) {
 const ACCESS_RATE_MAX = 5;
 const ACCESS_GLOBAL_MAX = 50;
 const ACCESS_RATE_WINDOW_MS = 60 * 60 * 1000;
+// v3.3.2: the per-client map is bounded. Before, every distinct key
+// (up to a full ~16 KB header value) was kept forever, so a flood of
+// distinct X-Forwarded-For values grew memory without limit. Now:
+// keys are truncated to 64 chars, keys whose hits have all aged out
+// of the window are swept before each insert of a new key, and the
+// map is capped at ACCESS_HITS_MAX_KEYS keys — when full, a new key
+// is simply not tracked per-client (the global ceiling above still
+// bounds total volume, so protection never depends on the map).
+const ACCESS_HITS_MAX_KEYS = 1000;
 const accessHits = new Map();
 let accessGlobalHits = [];
+function sweepAccessHits(now) {
+  for (const [key, stamps] of accessHits) {
+    const live = stamps.filter((t) => now - t < ACCESS_RATE_WINDOW_MS);
+    if (live.length) accessHits.set(key, live);
+    else accessHits.delete(key);
+  }
+}
 function accessRateLimited(ip) {
   const now = Date.now();
   accessGlobalHits = accessGlobalHits.filter((t) => now - t < ACCESS_RATE_WINDOW_MS);
   if (accessGlobalHits.length >= ACCESS_GLOBAL_MAX) return "global";
+  const known = accessHits.has(ip);
   const arr = (accessHits.get(ip) || []).filter((t) => now - t < ACCESS_RATE_WINDOW_MS);
   if (arr.length >= ACCESS_RATE_MAX) {
     accessHits.set(ip, arr);
     return "ip";
   }
-  arr.push(now);
-  accessHits.set(ip, arr);
+  if (known) {
+    arr.push(now);
+    accessHits.set(ip, arr);
+  } else {
+    sweepAccessHits(now);
+    if (accessHits.size < ACCESS_HITS_MAX_KEYS) accessHits.set(ip, [now]);
+  }
   accessGlobalHits.push(now);
   return false;
 }
 function clientIp(req) {
   const hops = String(req.headers["x-forwarded-for"] || "")
     .split(",").map((h) => h.trim()).filter(Boolean);
-  if (hops.length) return hops[hops.length - 1];
-  return req.socket.remoteAddress || "unknown";
+  const key = hops.length ? hops[hops.length - 1] : (req.socket.remoteAddress || "unknown");
+  return key.slice(0, 64);
 }
 
 function isValidEmail(raw) {
@@ -2113,7 +2161,11 @@ async function handleLogin(req, res) {
       lockedMin + " menit."));
   }
 
-  if (ADMIN_WHATSAPP && whatsapp === ADMIN_WHATSAPP && password === ADMIN_PASSWORD) {
+  // v3.3.2: fail closed — the admin branch may only match when a
+  // non-empty ADMIN_PASSWORD is actually configured. Before, the
+  // variable defaulted to "", so a deployment missing it would have
+  // accepted an empty submitted password as the admin.
+  if (ADMIN_WHATSAPP && ADMIN_PASSWORD && whatsapp === ADMIN_WHATSAPP && password === ADMIN_PASSWORD) {
     resetLoginGuard(whatsapp);
     const cookie = signSession({ uid: 0, role: "admin", name: "Admin", exp: Date.now() + SESSION_TTL_MS });
     res.writeHead(302, { Location: "/admin", "Set-Cookie": sessionCookie(cookie) });
@@ -2172,10 +2224,18 @@ async function handleMarkPaid(req, res, session) {
       [tenantId, period, session.uid]);
     if (pay.length) await sendReceiptForPayment(pay[0].id);
   }
+  // v3.3.2: allowlist the redirect target. The Referer pathname used
+  // to be trusted whenever it started with "/", which a
+  // protocol-relative pathname like "//evil.com" also satisfies — an
+  // open redirect via the Location header. Mark-paid is only ever
+  // posted from the dashboard, a kost detail page, or the payments
+  // page, so only those targets are honoured; anything else (foreign
+  // or unparseable Referer included) falls back to "/".
   let back = "/";
   try {
     const ref = new URL(req.headers.referer || "");
-    if (ref.pathname.startsWith("/")) back = ref.pathname;
+    if (ref.pathname === "/" || ref.pathname === "/payments" ||
+        /^\/kost\/\d+$/.test(ref.pathname)) back = ref.pathname;
   } catch { /* keep default */ }
   return redirect(res, back);
 }
@@ -2592,7 +2652,7 @@ function listenWithRetry(attemptsLeft) {
     }
   });
   server.listen(PORT, "0.0.0.0", () => {
-    console.log("Kost Tracker v3.3.1 listening on port " + PORT);
+    console.log("Kost Tracker v3.3.2 listening on port " + PORT);
   });
 }
 
@@ -2619,7 +2679,7 @@ module.exports = {
   migrate, backfillDefaultKosts, ensurePaymentsForPeriod, runDailyChecks,
   activeWaProvider, sendReceiptForPayment, buildTenantMessage,
   buildReceiptMessage, receiptNumber, parseTenantOffsets, isValidWaNumber,
-  clientIp, accessRateLimited, loginGuards, loginLockedMinutes,
+  clientIp, accessRateLimited, accessHits, loginGuards, loginLockedMinutes,
   flushAdminAlertSummary,
   server,
 };
