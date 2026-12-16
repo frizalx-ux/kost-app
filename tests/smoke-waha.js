@@ -198,14 +198,14 @@ function hashPw(pw) {
   const heroUris = jpegUris(lbody);
   check("v3.2 login: hero photo data-URI + warm dark overlay on main.auth",
     res.status === 200 && heroUris.length === 1 &&
-    lbody.includes("main.auth { background-image: linear-gradient(160deg, rgba(43,28,12,.58)") &&
+    lbody.includes("main.auth { background-image: radial-gradient(circle at 50% 35%, rgba(20,54,34,.28)") &&
     lbody.includes('url("data:image/jpeg;base64,'));
   check("v3.2 login: card keeps near-opaque surface + backdrop blur",
-    lbody.includes(".authcard { background: rgba(255,255,255,.96); backdrop-filter: blur(10px);"));
+    lbody.includes(".authcard { background: rgba(255,253,249,.93); backdrop-filter: blur(16px);"));
   check("v3.2.1 login: auth backdrop spans the full viewport (unconstrained main, 100dvh, cover)",
-    lbody.includes("main.auth { max-width: none; margin: 0; width: 100%; min-height: 100vh; min-height: 100dvh;") &&
-    lbody.includes("background-size: cover; background-position: center; }") &&
-    lbody.includes(".authcard { width: 100%; max-width: 400px;"));
+    lbody.includes("max-width: none; margin: 0; width: 100%; min-height: 100vh; min-height: 100dvh;") &&
+    lbody.includes("background-size: cover; background-position: center; background-attachment: fixed;") &&
+    lbody.includes("width: 100%; max-width: 416px;"));
   check("v3.1 markers on login: authcard, brandmark, tagline, favicon, tokens, 44px button",
     lbody.includes('class="authcard"') && lbody.includes('class="brandmark"') &&
     lbody.includes("Kelola kost Anda dengan tenang") && lbody.includes("data:image/svg+xml") &&
@@ -215,12 +215,12 @@ function hashPw(pw) {
   const headerUris = jpegUris(dbody);
   check("v3.2 dashboard: facade photo data-URI inside header band under gradient",
     res.status === 200 && headerUris.length === 1 &&
-    dbody.includes("header { background-image: linear-gradient(120deg, rgba(10,84,48,.93)") &&
+    dbody.includes("header { background-image: linear-gradient(125deg, rgba(8,66,38,.94)") &&
     dbody.includes('url("data:image/jpeg;base64,'));
   check("v3.2: hero and header photos are different images",
     heroUris.length === 1 && headerUris.length === 1 && heroUris[0] !== headerUris[0]);
   check("v3.1 markers on dashboard: sticky header, brandmark, kostcard",
-    dbody.includes("header { position: sticky;") && dbody.includes('class="brandmark"') &&
+    dbody.includes("position: sticky; top: 0; z-index: 20;") && dbody.includes('class="brandmark"') &&
     dbody.includes('class="kostcard"'));
 
   // ---- settings page + save -------------------------------------------------
@@ -300,8 +300,8 @@ function hashPw(pw) {
     landBody.includes("Cara Kerja") && landBody.includes("Ini pengingat pembayaran dari Kost Melati") &&
     landBody.includes("KWITANSI / BUKTI PEMBAYARAN") && landBody.includes("tidak ada pesan promosi"));
   check("v3.3 landing: hero photo still full-bleed on the wide card",
-    landBody.includes("main.auth { max-width: none;") && jpegUris(landBody).length === 1 &&
-    landBody.includes('class="authcard wide"'));
+    landBody.includes("max-width: none; margin: 0; width: 100%;") && jpegUris(landBody).length === 1 &&
+    landBody.includes('class="authcard wide landing"'));
 
   res = await fetch(base + "/login");
   const loginBody2 = await res.text();

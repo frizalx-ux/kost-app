@@ -941,23 +941,18 @@ function emptyState(text) {
 
 function layout(title, session, content) {
   const nav = session ? `
-    <nav>
+    <nav aria-label="Menu utama">
       ${session.role === "admin"
         ? `<a href="/admin">Admin</a><a href="/admin/requests">Permintaan Akses</a>`
         : `<a href="/">Dashboard</a><a href="/rooms">Kamar</a><a href="/tenants">Penyewa</a><a href="/payments">Pembayaran</a><a href="/settings">Pengaturan</a>`}
-      <form method="post" action="/logout" class="inline"><button type="submit" class="linkbtn">Keluar (${esc(session.name)})</button></form>
+      <form method="post" action="/logout" class="inline nav-logout"><button type="submit" class="linkbtn">Keluar (${esc(session.name)})</button></form>
     </nav>` : "";
-  // v3.2 photographic backgrounds (presentation only). Login page: the
-  // hero photo full-bleed under a warm dark gradient; the card stays
-  // near-opaque so all text keeps its v3.1 contrast. Signed-in pages: the
-  // facade photo sits inside the header band only, under the brand
-  // gradient at ~90% opacity as a quiet texture — content areas keep the
-  // clean cream background, no photos behind data. Static images only,
-  // so prefers-reduced-motion needs nothing extra.
+
   const bgStyle = session
-    ? `<style>header { background-image: linear-gradient(120deg, rgba(10,84,48,.93), rgba(18,131,74,.90) 58%, rgba(221,116,82,.88) 135%), url("${HEADER_BG}"); background-size: cover; background-position: center 42%; }</style>`
-    : `<style>main.auth { background-image: linear-gradient(160deg, rgba(43,28,12,.58), rgba(16,42,26,.78) 55%, rgba(9,32,20,.88)), url("${HERO_BG}"); background-size: cover; background-position: center; }
-  .authcard { background: rgba(255,255,255,.96); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }</style>`;
+    ? `<style>header { background-image: linear-gradient(125deg, rgba(8,66,38,.94), rgba(16,118,67,.90) 58%, rgba(208,104,70,.86) 135%), url("${HEADER_BG}"); background-size: cover; background-position: center 42%; }</style>`
+    : `<style>main.auth { background-image: radial-gradient(circle at 50% 35%, rgba(20,54,34,.28), rgba(10,24,16,.84) 75%), linear-gradient(160deg, rgba(43,28,12,.52), rgba(12,34,21,.76) 55%, rgba(7,24,15,.88)), url("${HERO_BG}"); background-size: cover; background-position: center; background-attachment: fixed; }
+  .authcard { background: rgba(255,253,249,.93); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }</style>`;
+
   return `<!DOCTYPE html>
 <html lang="id">
 <head>
@@ -970,169 +965,292 @@ ${FAVICON}
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg: #faf6ef; --surface: #ffffff; --ink: #2c2115; --ink-2: #57493a;
-    --muted: #77654f; --line: #e7d8bf; --line-soft: #f0e5d2;
-    --green: #0e7a43; --green-dark: #0a5c32; --green-ink: #0b6b39;
+    --bg: #faf6ef; --surface: #ffffff; --surface-warm: #fdfbf7;
+    --ink: #261c11; --ink-2: #524334;
+    --muted: #786651; --line: #e6d7be; --line-soft: #efe3cf;
+    --green: #0e7a43; --green-dark: #0a5c32; --green-ink: #0a6837;
+    --terra: #dd7452;
     --radius: 16px;
-    --shadow: 0 1px 2px rgba(93,64,28,.05), 0 12px 32px rgba(93,64,28,.07);
-    --shadow-sm: 0 1px 2px rgba(93,64,28,.05), 0 4px 14px rgba(93,64,28,.05);
-    --ring: 0 0 0 3px rgba(14,122,67,.22);
+    --shadow: 0 2px 4px rgba(45,30,12,.04), 0 18px 42px rgba(45,30,12,.10);
+    --shadow-sm: 0 1px 2px rgba(45,30,12,.04), 0 4px 14px rgba(45,30,12,.05);
+    --shadow-auth: 0 24px 64px rgba(8,22,14,.42), 0 4px 16px rgba(8,22,14,.18), inset 0 1px 0 rgba(255,255,255,.85);
+    --ring: 0 0 0 3.5px rgba(14,122,67,.20);
   }
   * { box-sizing: border-box; }
-  body { font-family: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
-         margin: 0; background: var(--bg); color: var(--ink); line-height: 1.5;
-         font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; }
-  header { position: sticky; top: 0; z-index: 20; color: #fff;
-           background: linear-gradient(120deg, #0a5430, #12834a 58%, #dd7452 135%);
-           box-shadow: 0 6px 20px rgba(10,84,48,.22); }
+  body {
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    margin: 0; background-color: var(--bg); color: var(--ink); line-height: 1.5;
+    background-image: radial-gradient(rgba(120,102,81,.13) 1px, transparent 1px);
+    background-size: 22px 22px;
+    font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased;
+  }
+
+  @keyframes fadeUp {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* ---------- Sticky Frosted Header ---------- */
+  header {
+    position: sticky; top: 0; z-index: 20; color: #fff;
+    background: linear-gradient(120deg, #0a5430, #12834a 58%, #dd7452 135%);
+    box-shadow: 0 8px 24px rgba(10,84,48,.22);
+    border-bottom: 1px solid rgba(255,255,255,.16);
+  }
   @media (max-width: 719px) { header { position: static; } }
-  .header-in { max-width: 880px; margin: 0 auto; padding: 12px 16px 14px; }
+  .header-in { max-width: 920px; margin: 0 auto; padding: 13px 16px 14px; }
   .brand { display: flex; align-items: center; gap: 10px; }
-  .brandmark { display: inline-flex; align-items: center; justify-content: center; flex: none;
-               width: 34px; height: 34px; border-radius: 10px;
-               background: rgba(255,255,255,.16); box-shadow: inset 0 0 0 1px rgba(255,255,255,.28); }
+  .brandmark {
+    display: inline-flex; align-items: center; justify-content: center; flex: none;
+    width: 35px; height: 35px; border-radius: 10px;
+    background: rgba(255,255,255,.16);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,.35), 0 2px 8px rgba(0,0,0,.12);
+  }
   .brandmark svg { width: 20px; height: 20px; }
-  .brandname { font-size: 19px; font-weight: 800; letter-spacing: -.01em; }
+  .brandname { font-size: 19px; font-weight: 800; letter-spacing: -.015em; }
   .brandname .dot { color: #ffd9a0; }
-  nav { display: flex; gap: 6px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
-  nav a { color: #fff; text-decoration: none; font-weight: 600; font-size: 13.5px;
-          min-height: 40px; display: inline-flex; align-items: center;
-          padding: 8px 13px; border-radius: 999px; background: rgba(255,255,255,.14);
-          transition: background .15s ease; }
-  nav a:hover { background: rgba(255,255,255,.28); }
+  nav { display: flex; gap: 6px; align-items: center; margin-top: 11px; flex-wrap: wrap; }
+  .nav-logout { margin-left: auto; }
+  @media (max-width: 640px) { .nav-logout { margin-left: 0; } }
+  nav a, .linkbtn {
+    color: #fff; text-decoration: none; font-weight: 600; font-size: 13px;
+    min-height: 38px; display: inline-flex; align-items: center;
+    padding: 7px 14px; border-radius: 999px;
+    background: rgba(255,255,255,.13); border: 1px solid rgba(255,255,255,.12);
+    backdrop-filter: blur(6px); font-family: inherit; cursor: pointer;
+    transition: background .15s ease, border-color .15s ease, transform .12s ease;
+  }
+  nav a:hover, .linkbtn:hover { background: rgba(255,255,255,.26); border-color: rgba(255,255,255,.32); transform: translateY(-1px); }
   nav a:focus-visible, .linkbtn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(255,255,255,.55); }
-  .linkbtn { background: rgba(255,255,255,.14); border: none; color: #fff; font-weight: 600;
-             font-size: 13.5px; cursor: pointer; min-height: 40px; display: inline-flex; align-items: center;
-             padding: 8px 13px; border-radius: 999px; font-family: inherit; transition: background .15s ease; }
-  .linkbtn:hover { background: rgba(255,255,255,.28); }
-  main { max-width: 880px; margin: 0 auto; padding: 24px 16px 48px; }
-  main.auth { max-width: none; margin: 0; width: 100%; min-height: 100vh; min-height: 100dvh;
-              display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
-  .authcard { width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--line-soft);
-              border-radius: 20px; box-shadow: var(--shadow); padding: 34px 30px 30px; }
-  .authhero { text-align: center; margin-bottom: 24px; }
-  .authhero .brandmark { width: 58px; height: 58px; border-radius: 17px;
-              background: linear-gradient(135deg, #0a5430, #12834a 60%, #dd7452 145%);
-              box-shadow: 0 10px 22px rgba(10,84,48,.28); }
-  .authhero .brandmark svg { width: 31px; height: 31px; }
-  .authhero h2 { font-size: 25px; margin: 15px 0 5px; letter-spacing: -.02em; }
-  .authhero .tagline { color: var(--muted); font-size: 14px; margin: 0; line-height: 1.55; }
-  .greet { margin: 2px 0 4px; }
-  .greet h2 { font-size: 25px; margin: 0 0 3px; font-weight: 800; letter-spacing: -.02em; }
+
+  /* ---------- Main & Auth Viewport ---------- */
+  main { max-width: 920px; margin: 0 auto; padding: 26px 16px 56px; }
+  main.auth {
+    max-width: none; margin: 0; width: 100%; min-height: 100vh; min-height: 100dvh;
+    display: flex; align-items: center; justify-content: center; padding: 28px 16px;
+  }
+
+  .authcard {
+    position: relative; width: 100%; max-width: 416px;
+    background: var(--surface); border: 1px solid rgba(255,255,255,.55);
+    border-radius: 22px; box-shadow: var(--shadow-auth);
+    padding: 34px 30px 28px; animation: fadeUp .38s ease both;
+  }
+  .authcard.wide { max-width: 620px; }
+  .authcard.wide.landing { max-width: 940px; padding: 34px 34px 30px; }
+  @media (max-width: 600px) { .authcard, .authcard.wide.landing { padding: 26px 20px 24px; border-radius: 18px; } }
+
+  .authhero { text-align: center; margin-bottom: 22px; }
+  .authhero .brandmark {
+    width: 58px; height: 58px; border-radius: 17px;
+    background: linear-gradient(135deg, #0a5430, #138c50 58%, #dd7452 145%);
+    box-shadow: 0 12px 24px rgba(10,84,48,.30), inset 0 1px 0 rgba(255,255,255,.35);
+  }
+  .authhero .brandmark svg { width: 30px; height: 30px; }
+  .authpill {
+    display: inline-flex; align-items: center; gap: 6px; margin-top: 12px;
+    padding: 4px 11px; border-radius: 999px;
+    background: #eef8f2; border: 1px solid #cde7d6; color: var(--green-ink);
+    font-size: 11.5px; font-weight: 700; letter-spacing: .02em;
+  }
+  .authpill::before {
+    content: ""; width: 6px; height: 6px; border-radius: 50%;
+    background: #14a35b; box-shadow: 0 0 0 3px rgba(20,163,91,.18);
+  }
+  .authhero h2 { font-size: 26px; margin: 10px 0 6px; font-weight: 800; letter-spacing: -.025em; color: var(--ink); }
+  .authhero .tagline { color: var(--muted); font-size: 14px; margin: 0 auto; max-width: 440px; line-height: 1.55; }
+
+  /* ---------- Dashboard & Stat Cards ---------- */
+  .greet { margin: 2px 0 6px; }
+  .greet h2 { font-size: 26px; margin: 0 0 4px; font-weight: 800; letter-spacing: -.025em; }
   .greet .sub { color: var(--muted); font-size: 14px; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin: 18px 0 10px; }
-  .card { background: var(--surface); border-radius: var(--radius); padding: 18px 16px;
-          box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft); }
-  .card .num { font-size: clamp(21px, 6vw, 27px); font-weight: 800; line-height: 1.15; letter-spacing: -.02em; }
-  .card .lbl { font-size: 12.5px; color: var(--muted); margin-top: 4px; font-weight: 600; }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 18px 0 12px; }
+  .card {
+    background: var(--surface); border-radius: var(--radius); padding: 18px 16px;
+    box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft);
+    transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease;
+    animation: fadeUp .32s ease both;
+  }
+  .card:hover { transform: translateY(-2px); box-shadow: var(--shadow); border-color: var(--line); }
+  .card .num { font-size: clamp(21px, 5vw, 27px); font-weight: 800; line-height: 1.15; letter-spacing: -.02em; }
+  .card .lbl { font-size: 12.5px; color: var(--muted); margin-top: 5px; font-weight: 600; }
+  .card.warn { border-color: #f3cbc3; background: linear-gradient(180deg, #fff8f7, #fff); }
   .card.warn .num { color: #b02a1e; }
+  .card.good { border-color: #cde7d6; background: linear-gradient(180deg, #f6fbf8, #fff); }
   .card.good .num { color: var(--green-ink); }
-  .kostcard { display: block; background: var(--surface); border-radius: var(--radius); padding: 18px; margin-bottom: 12px;
-              box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft); border-left: 5px solid #ccc;
-              text-decoration: none; color: inherit; transition: box-shadow .15s ease; }
-  .kostcard:hover { box-shadow: var(--shadow); }
+
+  /* ---------- Kost Cards ---------- */
+  .kostcard {
+    display: block; background: var(--surface); border-radius: var(--radius); padding: 18px 20px; margin-bottom: 12px;
+    box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft); border-left: 5px solid #ccc;
+    text-decoration: none; color: inherit;
+    transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease;
+  }
+  .kostcard:hover { transform: translateY(-2px); box-shadow: var(--shadow); border-color: var(--line); }
   .kostcard .row { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; flex-wrap: wrap; }
-  .kostcard h3 { margin: 0; font-size: 18px; font-weight: 800; letter-spacing: -.01em; }
-  .citybadge { font-size: 11.5px; padding: 4px 10px; border-radius: 999px; font-weight: 700;
-               background: #fdf0e2; color: #a8541c; white-space: nowrap; }
-  .koststats { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 10px; font-size: 13px; color: var(--ink-2); }
+  .kostcard h3 { margin: 0; font-size: 18px; font-weight: 800; letter-spacing: -.015em; }
+  .citybadge {
+    font-size: 11.5px; padding: 4px 10px; border-radius: 999px; font-weight: 700;
+    background: #fdf0e2; color: #a8541c; border: 1px solid #f4d8ba; white-space: nowrap;
+  }
+  .koststats { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 11px; padding-top: 10px; border-top: 1px solid #f4ecde; font-size: 13px; color: var(--ink-2); }
   .koststats b { color: var(--ink); }
-  .item { background: var(--surface); border-radius: 14px; padding: 14px 16px; margin-bottom: 10px;
-          box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft); }
+
+  /* ---------- List Items & Badges ---------- */
+  .item {
+    background: var(--surface); border-radius: 14px; padding: 15px 17px; margin-bottom: 10px;
+    box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft);
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  .item:hover { border-color: var(--line); box-shadow: var(--shadow); }
   .item .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
   .item .row > div:first-child { min-width: 0; }
-  .badge { font-size: 11.5px; padding: 4px 10px; border-radius: 999px; font-weight: 700;
-           letter-spacing: .01em; white-space: nowrap; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11.5px; padding: 4px 10px; border-radius: 999px; font-weight: 700;
+    letter-spacing: .01em; white-space: nowrap;
+  }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .85; }
   .paid { background: #e2f3e9; color: #0b6b39; }
   .duesoon { background: #faf0d3; color: #86600a; }
   .overdue, .unpaid { background: #fae7e3; color: #9c2b1d; }
   .pending { background: #e8eef4; color: #3c5a75; }
   .empty { background: #efede7; color: #6f6a5c; }
-  .roomgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
-  .roomtile { border-radius: var(--radius); padding: 16px; border: 1px solid var(--line-soft);
-              background: var(--surface); box-shadow: var(--shadow-sm); }
+
+  /* ---------- Room Map Tiles ---------- */
+  .roomgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 12px; }
+  .roomtile {
+    border-radius: var(--radius); padding: 16px; border: 1px solid var(--line-soft);
+    background: var(--surface); box-shadow: var(--shadow-sm);
+    transition: transform .15s ease, box-shadow .15s ease;
+  }
+  .roomtile:hover { transform: translateY(-2px); box-shadow: var(--shadow); }
   .roomtile .rname { font-weight: 800; font-size: 15.5px; margin-bottom: 2px; letter-spacing: -.01em; }
   .roomtile .rprice { font-size: 12.5px; color: var(--muted); margin-bottom: 10px; }
-  .roomtile .rtenant { font-size: 13px; margin-top: 9px; }
-  .roomtile.st-paid { border-color: #cde7d6; background: #f4faf6; }
-  .roomtile.st-duesoon { border-color: #ecdcae; background: #fdf9ec; }
-  .roomtile.st-overdue { border-color: #f0c8c0; background: #fdf4f2; }
+  .roomtile .rtenant { font-size: 13px; margin-top: 10px; padding-top: 8px; border-top: 1px dashed rgba(120,102,81,.22); }
+  .roomtile.st-paid { border-color: #bfe2cc; background: linear-gradient(180deg, #f4faf6, #ffffff); }
+  .roomtile.st-duesoon { border-color: #ead7a1; background: linear-gradient(180deg, #fdf9ec, #ffffff); }
+  .roomtile.st-overdue { border-color: #eec1b8; background: linear-gradient(180deg, #fdf3f1, #ffffff); }
   .roomtile.st-empty { border-color: #e4ded0; background: #fbfaf7; }
-  .roomtile.st-pending { border-color: #cfdce8; background: #f5f8fb; }
-  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px;
-         min-height: 44px; background: var(--green); color: #fff; border: 1px solid transparent;
-         border-radius: 12px; padding: 10px 18px; font-size: 14.5px; font-weight: 700;
-         text-decoration: none; cursor: pointer; font-family: inherit;
-         transition: background .15s ease, transform .05s ease, box-shadow .15s ease; }
-  .btn:hover { background: var(--green-dark); }
+  .roomtile.st-pending { border-color: #c8d8e6; background: linear-gradient(180deg, #f5f8fb, #ffffff); }
+
+  /* ---------- Buttons ---------- */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    min-height: 44px; background: linear-gradient(180deg, #118b4d, #0c6b3b); color: #fff;
+    border: 1px solid rgba(9,74,41,.35); border-radius: 12px; padding: 10px 18px;
+    font-size: 14.5px; font-weight: 700; text-decoration: none; cursor: pointer; font-family: inherit;
+    box-shadow: 0 4px 12px rgba(14,122,67,.22), inset 0 1px 0 rgba(255,255,255,.22);
+    transition: filter .15s ease, transform .1s ease, box-shadow .15s ease;
+  }
+  .btn:hover { filter: brightness(1.06); transform: translateY(-1px); box-shadow: 0 8px 18px rgba(14,122,67,.28), inset 0 1px 0 rgba(255,255,255,.25); }
   .btn:active { transform: translateY(1px); }
   .btn:focus-visible { outline: none; box-shadow: var(--ring); }
-  .btn.secondary { background: #f3ecdd; color: #4a3a28; }
-  .btn.danger{background:#b3261e;color:#fff;}
-  .btn.secondary:hover { background: #e9dfc9; }
-  .btn.wa { background: #20bd5a; color: #04330f; }
-  .btn.wa:hover { background: #1aa64e; }
-  .btn.small { min-height: 44px; padding: 8px 13px; font-size: 13px; border-radius: 10px; }
+  .btn.secondary {
+    background: #f4ede0; color: #4a3a28; border-color: #e2d3ba;
+    box-shadow: 0 1px 2px rgba(45,30,12,.04);
+  }
+  .btn.secondary:hover { background: #ebe0cc; filter: none; box-shadow: 0 3px 8px rgba(45,30,12,.08); }
+  .btn.danger { background: linear-gradient(180deg, #c73229, #a4221a); border-color: rgba(140,20,14,.35); box-shadow: 0 4px 12px rgba(179,38,30,.22); }
+  .btn.wa { background: linear-gradient(180deg, #25cc63, #1cb253); color: #032e0d; border-color: rgba(18,130,58,.25); box-shadow: 0 4px 12px rgba(32,189,90,.22); }
+  .btn.small { min-height: 40px; padding: 7px 13px; font-size: 13px; border-radius: 10px; }
+
+  /* ---------- Forms, Inputs & Password Toggle ---------- */
   form.inline { display: inline; }
-  .formbox { background: var(--surface); border-radius: var(--radius); padding: 20px;
-             box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft); }
-  label { display: block; font-size: 13px; font-weight: 700; margin: 14px 0 6px; color: #4a3a28; }
-  input, select, textarea { width: 100%; min-height: 48px; padding: 11px 13px; border: 1px solid #ddd0ba;
-                            border-radius: 12px; font-size: 15px; font-family: inherit; background: #fff;
-                            color: var(--ink); transition: border-color .15s ease, box-shadow .15s ease; }
+  .formbox {
+    background: var(--surface); border-radius: var(--radius); padding: 22px;
+    box-shadow: var(--shadow-sm); border: 1px solid var(--line-soft);
+  }
+  label { display: block; font-size: 12.5px; font-weight: 700; margin: 14px 0 6px; color: #463727; letter-spacing: .01em; }
+  input, select, textarea {
+    width: 100%; min-height: 46px; padding: 10px 13px; border: 1px solid #d9cbb3;
+    border-radius: 11px; font-size: 14.5px; font-family: inherit;
+    background: var(--surface-warm); color: var(--ink);
+    box-shadow: inset 0 1px 2px rgba(44,33,21,.03);
+    transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+  }
   textarea { min-height: 0; }
-  input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; accent-color: var(--green); }
-  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--green); box-shadow: var(--ring); }
-  .error { background: #fae7e3; color: #9c2b1d; padding: 12px 14px; border-radius: 12px; margin-bottom: 12px; font-size: 14px; }
-  .okbox { background: #e2f3e9; color: #0b6b39; padding: 12px 14px; border-radius: 12px; margin-bottom: 12px; font-size: 14px; }
+  input[type="checkbox"], input[type="radio"] { width: auto; min-height: 0; accent-color: var(--green); box-shadow: none; }
+  input:focus, select:focus, textarea:focus { outline: none; background: #fff; border-color: var(--green); box-shadow: var(--ring); }
+
+  .input-wrap { position: relative; display: flex; align-items: center; }
+  .input-wrap input { padding-right: 84px; }
+  .pw-toggle {
+    position: absolute; right: 8px; background: #f3ecdd; border: 1px solid #e2d4bc; color: #4a3a28;
+    border-radius: 8px; padding: 5px 10px; font-size: 11.5px; font-weight: 700;
+    font-family: inherit; cursor: pointer; transition: background .15s ease;
+  }
+  .pw-toggle:hover { background: #e8dcc6; }
+
+  .error, .okbox {
+    display: flex; align-items: flex-start; gap: 9px;
+    padding: 11px 14px; border-radius: 11px; margin-bottom: 14px; font-size: 13.5px; font-weight: 600; line-height: 1.45;
+  }
+  .error { background: #fdf0ed; color: #9c2b1d; border: 1px solid #f2c9c0; border-left: 4px solid #c63928; }
+  .okbox { background: #ecf8f1; color: #0b6b39; border: 1px solid #c3e6cf; border-left: 4px solid #0e7a43; }
   .muted { color: var(--muted); font-size: 13px; }
-  h2 { font-size: 17.5px; margin: 26px 0 12px; font-weight: 800; letter-spacing: -.01em; }
+  h2 { font-size: 18px; margin: 28px 0 12px; font-weight: 800; letter-spacing: -.015em; }
   h2:first-child { margin-top: 0; }
-  .empty-state { text-align: center; color: var(--muted); font-size: 14px; padding: 24px 16px;
-                 background: var(--surface); border: 1px dashed #ddd0ba; border-radius: var(--radius);
-                 margin-bottom: 12px; }
-  .empty-state svg { width: 26px; height: 26px; opacity: .5; margin-bottom: 7px; }
+
+  .empty-state {
+    text-align: center; color: var(--muted); font-size: 14px; padding: 26px 16px;
+    background: var(--surface); border: 1px dashed #d8c8ae; border-radius: var(--radius); margin-bottom: 12px;
+  }
+  .empty-state svg { width: 28px; height: 28px; opacity: .5; margin-bottom: 8px; }
   .empty-state p { margin: 0; }
+
   .swatches { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
   .swatches label { margin: 0; cursor: pointer; }
   .swatches input { position: absolute; opacity: 0; width: auto; }
-  .swatch { display: inline-block; width: 34px; height: 34px; border-radius: 50%; border: 3px solid transparent; }
-  .swatches input:checked + .swatch { border-color: #2b2118; }
-  .radios label { display: flex; gap: 9px; align-items: center; font-weight: 600; margin: 4px 0;
-                  min-height: 36px; cursor: pointer; }
+  .swatch { display: inline-block; width: 34px; height: 34px; border-radius: 50%; border: 3px solid transparent; transition: transform .12s ease; }
+  .swatches input:checked + .swatch { border-color: #261c11; transform: scale(1.08); }
+  .radios label { display: flex; gap: 9px; align-items: center; font-weight: 600; margin: 4px 0; min-height: 36px; cursor: pointer; }
   .radios input { width: auto; flex: none; }
-  .logmsg { white-space: pre-wrap; font-size: 13px; color: var(--ink-2); margin-top: 6px; line-height: 1.55; }
+  .logmsg { white-space: pre-wrap; font-size: 13px; color: var(--ink-2); margin-top: 8px; padding-top: 8px; border-top: 1px dashed #ede2ce; line-height: 1.55; }
   .backlink { font-size: 13.5px; font-weight: 700; color: var(--green-dark); text-decoration: none; }
   .backlink:hover { text-decoration: underline; }
-  .authcard.wide { max-width: 600px; }
-  .landing-h { font-size: 21px; font-weight: 800; letter-spacing: -.01em; margin: 2px 0 4px; text-align: center; }
-  .benefits { list-style: none; margin: 16px 0 4px; padding: 0; text-align: left; }
-  .benefits li { position: relative; padding: 6px 0 6px 31px; font-size: 14.5px; color: var(--ink-2); }
-  .benefits li::before { content: "✓"; position: absolute; left: 1px; top: 6px; width: 20px; height: 20px;
-                         border-radius: 50%; background: #e2f3e9; color: #0b6b39; font-size: 12px;
-                         font-weight: 800; display: inline-flex; align-items: center; justify-content: center; }
+
+  /* ---------- Landing Page 2-Column Showcase ---------- */
+  .landing-grid { display: grid; grid-template-columns: 1fr 1.05fr; gap: 30px; align-items: start; margin-top: 10px; }
+  @media (max-width: 820px) { .landing-grid { grid-template-columns: 1fr; gap: 22px; } }
+  .landing-h { font-size: 23px; font-weight: 800; letter-spacing: -.02em; margin: 0 0 8px; line-height: 1.2; text-align: left; }
+  .benefits { list-style: none; margin: 14px 0 4px; padding: 0; text-align: left; }
+  .benefits li { position: relative; padding: 7px 0 7px 31px; font-size: 14.5px; color: var(--ink-2); }
+  .benefits li::before {
+    content: "✓"; position: absolute; left: 1px; top: 8px; width: 20px; height: 20px;
+    border-radius: 50%; background: #e2f3e9; color: #0b6b39; font-size: 12px;
+    font-weight: 800; display: inline-flex; align-items: center; justify-content: center;
+  }
   .cta-row { display: flex; gap: 10px; margin-top: 20px; flex-wrap: wrap; }
-  .cta-row .btn { flex: 1 1 160px; }
-  .howto { margin-top: 28px; text-align: left; border-top: 1px solid var(--line-soft); padding-top: 20px; }
-  .howto h3 { font-size: 16px; margin: 0 0 10px; font-weight: 800; letter-spacing: -.01em; }
-  .steps { margin: 0 0 6px; padding-left: 20px; font-size: 14px; color: var(--ink-2); }
+  .cta-row .btn { flex: 1 1 150px; }
+  .howto { text-align: left; background: #f8f4eb; border: 1px solid var(--line-soft); border-radius: 16px; padding: 20px; }
+  .howto h3 { font-size: 15.5px; margin: 0 0 10px; font-weight: 800; letter-spacing: -.01em; }
+  .steps { margin: 0 0 8px; padding-left: 20px; font-size: 13.5px; color: var(--ink-2); }
   .steps li { margin: 6px 0; }
   .steps b { color: var(--ink); }
-  .mocklabel { font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase;
-               letter-spacing: .05em; margin: 16px 0 6px; }
-  .mockchat { background: #eee7d6; border-radius: 14px; padding: 12px; }
-  .mockbubble { background: #ffffff; border-radius: 4px 12px 12px 12px; padding: 10px 12px;
-                font-size: 13px; white-space: pre-wrap; line-height: 1.55; color: var(--ink);
-                box-shadow: 0 1px 1px rgba(93,64,28,.12); }
-  .mockreceipt { background: #fff; border: 1px dashed #ddd0ba; border-radius: 12px; padding: 14px 16px; font-size: 13.5px; }
-  .mockreceipt .rtitle { font-weight: 800; text-align: center; letter-spacing: .02em; margin-bottom: 8px; }
+  .mocklabel {
+    font-size: 11px; font-weight: 800; color: var(--muted); text-transform: uppercase;
+    letter-spacing: .06em; margin: 14px 0 6px;
+  }
+  .mockchat { background: #e5ddd5; border: 1px solid #d5cbc0; border-radius: 14px; padding: 12px; }
+  .mockbubble {
+    background: #ffffff; border-radius: 4px 12px 12px 12px; padding: 10px 12px;
+    font-size: 12.5px; white-space: pre-wrap; line-height: 1.55; color: var(--ink);
+    box-shadow: 0 1px 2px rgba(45,30,12,.10);
+  }
+  .mockreceipt {
+    background: #fff; border: 1px solid #e6d7be; border-top: 3px solid var(--green);
+    border-radius: 12px; padding: 14px 16px; font-size: 13px; box-shadow: var(--shadow-sm);
+  }
+  .mockreceipt .rtitle { font-weight: 800; text-align: center; letter-spacing: .03em; margin-bottom: 8px; padding-bottom: 7px; border-bottom: 1px dashed #e6d7be; }
   .mockreceipt .rrow { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; }
   .mockreceipt .rrow span:first-child { color: var(--muted); }
   .mockreceipt .lunas { color: #0b6b39; font-weight: 800; }
-  .privacy-note { font-size: 12.5px; color: var(--muted); text-align: center; margin: 14px 0 0; line-height: 1.55; }
+  .privacy-note { font-size: 12px; color: var(--muted); text-align: left; margin: 14px 0 0; line-height: 1.55; }
   .hp { position: absolute !important; left: -9999px !important; top: -9999px; width: 1px; height: 1px; opacity: 0; }
   a:focus-visible { outline: none; box-shadow: var(--ring); border-radius: 6px; }
-  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 </style>
 ${bgStyle}
 </head>
@@ -1152,19 +1270,36 @@ function loginPage(error) {
     <div class="authcard">
       <div class="authhero">
         <span class="brandmark">${BRAND_SVG}</span>
+        <div><span class="authpill">Tagihan &amp; Kwitansi Otomatis</span></div>
         <h2>Kost Tracker</h2>
         <p class="tagline">Kelola kost Anda dengan tenang — tagihan, pengingat, dan kwitansi berjalan otomatis.</p>
       </div>
-      ${error ? `<div class="error">${esc(error)}</div>` : ""}
+      ${error ? `<div class="error"><span>!</span><span>${esc(error)}</span></div>` : ""}
       <form method="post" action="/login">
-        <label>Nomor WhatsApp</label>
-        <input name="whatsapp" type="tel" inputmode="tel" placeholder="08xxxxxxxxxx" autocomplete="username" required>
-        <label>Kata Sandi</label>
-        <input name="password" type="password" autocomplete="current-password" required>
+        <label for="login-wa">Nomor WhatsApp</label>
+        <input id="login-wa" name="whatsapp" type="tel" inputmode="tel" placeholder="08xxxxxxxxxx" autocomplete="username" required>
+        <label for="login-pw">Kata Sandi</label>
+        <div class="input-wrap">
+          <input id="login-pw" name="password" type="password" placeholder="Masukkan kata sandi" autocomplete="current-password" required>
+          <button type="button" class="pw-toggle" id="pw-toggle" aria-label="Tampilkan kata sandi">Lihat</button>
+        </div>
         <p style="margin:20px 0 0;"><button class="btn" type="submit" style="width:100%;">Masuk</button></p>
       </form>
       <p class="muted" style="text-align:center; margin:18px 0 0;">Belum punya akun? <a class="backlink" href="/minta-akses">Minta akses</a></p>
-    </div>`);
+    </div>
+    <script>
+      (function () {
+        var btn = document.getElementById("pw-toggle");
+        var pw = document.getElementById("login-pw");
+        if (!btn || !pw) return;
+        btn.addEventListener("click", function () {
+          var show = pw.type === "password";
+          pw.type = show ? "text" : "password";
+          btn.textContent = show ? "Tutup" : "Lihat";
+          btn.setAttribute("aria-label", show ? "Sembunyikan kata sandi" : "Tampilkan kata sandi");
+        });
+      })();
+    </script>`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1184,43 +1319,48 @@ const SAMPLE_REMINDER_TEXT =
 
 function landingPage() {
   return layout("Selamat Datang", null, `
-    <div class="authcard wide">
-      <div class="authhero">
+    <div class="authcard wide landing">
+      <div class="authhero" style="margin-bottom:18px;">
         <span class="brandmark">${BRAND_SVG}</span>
+        <div><span class="authpill">Untuk Pemilik Kost Indonesia</span></div>
         <h2>Kost Tracker</h2>
         <p class="tagline">Kelola kost Anda dengan tenang — tagihan, pengingat, dan kwitansi berjalan otomatis.</p>
       </div>
-      <p class="landing-h">Kelola kost tanpa drama tagihan.</p>
-      <ul class="benefits">
-        <li>Semua kost, kamar, dan penghuni dalam satu dashboard</li>
-        <li>Pengingat WhatsApp otomatis ke penghuni sebelum jatuh tempo</li>
-        <li>Kwitansi digital terkirim otomatis saat pembayaran lunas</li>
-        <li>Pantau okupansi dan pemasukan bulan ini sekilas</li>
-      </ul>
-      <div class="cta-row">
-        <a class="btn" href="/minta-akses">Minta Akses</a>
-        <a class="btn secondary" href="/login">Masuk</a>
-      </div>
-      <p class="privacy-note">Kontakmu hanya dipakai untuk menghubungimu soal akses. Tidak dibagikan ke pihak lain, dan tidak ada pesan promosi.</p>
-      <div class="howto">
-        <h3>Cara Kerja</h3>
-        <ol class="steps">
-          <li><b>Daftar kost &amp; kamar</b> — tambahkan kost, kamar, dan penghuni Anda sekali saja.</li>
-          <li><b>Pengingat otomatis ke penghuni</b> — penghuni menerima WhatsApp sebelum jatuh tempo; Anda cukup memantau.</li>
-          <li><b>Tandai lunas, kwitansi terkirim</b> — sekali klik, penghuni langsung menerima kwitansi digital.</li>
-        </ol>
-        <p class="mocklabel">Contoh pengingat WhatsApp ke penghuni</p>
-        <div class="mockchat"><div class="mockbubble">${esc(SAMPLE_REMINDER_TEXT)}</div></div>
-        <p class="mocklabel">Contoh kwitansi digital</p>
-        <div class="mockreceipt">
-          <div class="rtitle">KWITANSI / BUKTI PEMBAYARAN</div>
-          <div class="rrow"><span>No</span><b>KW-202701-0001</b></div>
-          <div class="rrow"><span>Kost</span><b>Kost Melati</b></div>
-          <div class="rrow"><span>Kamar</span><b>Kamar 3</b></div>
-          <div class="rrow"><span>Penyewa</span><b>Andi</b></div>
-          <div class="rrow"><span>Periode</span><b>Januari 2027</b></div>
-          <div class="rrow"><span>Jumlah</span><b>Rp1.500.000</b></div>
-          <div class="rrow"><span>Status</span><span class="lunas">LUNAS</span></div>
+      <div class="landing-grid">
+        <div>
+          <p class="landing-h">Kelola kost tanpa drama tagihan.</p>
+          <ul class="benefits">
+            <li>Semua kost, kamar, dan penghuni dalam satu dashboard</li>
+            <li>Pengingat WhatsApp otomatis ke penghuni sebelum jatuh tempo</li>
+            <li>Kwitansi digital terkirim otomatis saat pembayaran lunas</li>
+            <li>Pantau okupansi dan pemasukan bulan ini sekilas</li>
+          </ul>
+          <div class="cta-row">
+            <a class="btn" href="/minta-akses">Minta Akses</a>
+            <a class="btn secondary" href="/login">Masuk</a>
+          </div>
+          <p class="privacy-note">Kontakmu hanya dipakai untuk menghubungimu soal akses. Tidak dibagikan ke pihak lain, dan tidak ada pesan promosi.</p>
+        </div>
+        <div class="howto">
+          <h3>Cara Kerja</h3>
+          <ol class="steps">
+            <li><b>Daftar kost &amp; kamar</b> — tambahkan kost, kamar, dan penghuni Anda sekali saja.</li>
+            <li><b>Pengingat otomatis ke penghuni</b> — penghuni menerima WhatsApp sebelum jatuh tempo; Anda cukup memantau.</li>
+            <li><b>Tandai lunas, kwitansi terkirim</b> — sekali klik, penghuni langsung menerima kwitansi digital.</li>
+          </ol>
+          <p class="mocklabel">Contoh pengingat WhatsApp ke penghuni</p>
+          <div class="mockchat"><div class="mockbubble">${esc(SAMPLE_REMINDER_TEXT)}</div></div>
+          <p class="mocklabel">Contoh kwitansi digital</p>
+          <div class="mockreceipt">
+            <div class="rtitle">KWITANSI / BUKTI PEMBAYARAN</div>
+            <div class="rrow"><span>No</span><b>KW-202701-0001</b></div>
+            <div class="rrow"><span>Kost</span><b>Kost Melati</b></div>
+            <div class="rrow"><span>Kamar</span><b>Kamar 3</b></div>
+            <div class="rrow"><span>Penyewa</span><b>Andi</b></div>
+            <div class="rrow"><span>Periode</span><b>Januari 2027</b></div>
+            <div class="rrow"><span>Jumlah</span><b>Rp1.500.000</b></div>
+            <div class="rrow"><span>Status</span><span class="lunas">LUNAS</span></div>
+          </div>
         </div>
       </div>
     </div>`);
