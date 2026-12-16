@@ -9,6 +9,7 @@
 -- once to gain recipient/kind columns and a four-key uniqueness rule —
 -- existing rows are preserved and marked recipient='owner',
 -- kind='reminder' (all pre-v3 rows are owner reminders).
+-- v3.4: owners.active (admin deactivate). Delete is empty-account-only.
 -- v3.3: adds access_requests, the public request-access funnel table
 -- (created with CREATE TABLE IF NOT EXISTS like the rest).
 -- Originally applied to Turso database "fx-main" (org fx-studio) on
@@ -28,6 +29,9 @@ CREATE TABLE IF NOT EXISTS owners(
     tenant_reminder_offsets TEXT NOT NULL DEFAULT '-3,-1',
     -- v3: free-text payment instructions included in tenant reminders.
     payment_info TEXT NOT NULL DEFAULT '',
+    -- v3.4: admin deactivate switch; 0 blocks login + automatic WhatsApp
+    -- messages without deleting any data.
+    active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

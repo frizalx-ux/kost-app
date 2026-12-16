@@ -345,6 +345,15 @@ function hashPassword(password) {
   return salt + ":" + hash;
 }
 
+// Constant-time string compare (admin password). Both sides are hashed
+// first so timingSafeEqual always sees equal-length buffers and the
+// comparison leaks neither content nor length.
+function constantTimeEqual(a, b) {
+  const ha = crypto.createHash("sha256").update(String(a)).digest();
+  const hb = crypto.createHash("sha256").update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
 function verifyPassword(password, stored) {
   const parts = String(stored || "").split(":");
   if (parts.length !== 2) return false;
@@ -530,6 +539,10 @@ async function migrate() {
     "tenant_reminder_offsets TEXT NOT NULL DEFAULT '-3,-1'");
   await addColumnIfMissing("owners", "payment_info",
     "payment_info TEXT NOT NULL DEFAULT ''");
+  // v3.4: admin can deactivate an owner (blocks login + all automatic
+  // WhatsApp messages) without deleting any of their data.
+  await addColumnIfMissing("owners", "active",
+    "active INTEGER NOT NULL DEFAULT 1");
   await addColumnIfMissing("payments", "due_date", "due_date TEXT");
   await addColumnIfMissing("payments", "paid_at", "paid_at TEXT");
   await addColumnIfMissing("notifications_log", "provider",
@@ -584,7 +597,8 @@ async function ensurePaymentsForPeriod(ownerId, period) {
      SELECT t.owner_id, t.id, ?, r.price, 'unpaid', ? || '-' || printf('%02d', t.due_day)
        FROM tenants t
        JOIN rooms r ON r.id = t.room_id
-      WHERE t.active = 1` + (ownerId ? " AND t.owner_id = ?" : "");
+       JOIN owners o ON o.id = t.owner_id
+      WHERE t.active = 1 AND o.active = 1` + (ownerId ? " AND t.owner_id = ?" : "");
   const args = ownerId ? [period, period, ownerId] : [period, period];
   const { affected } = await dbExecute(sql, args);
   return affected;
@@ -762,10 +776,11 @@ async function sendReceiptForPayment(paymentId) {
               t.name AS tenant_name, t.whatsapp AS tenant_wa,
               r.name AS room_name, k.name AS kost_name
          FROM payments p
+         JOIN owners o ON o.id = p.owner_id
          JOIN tenants t ON t.id = p.tenant_id
          LEFT JOIN rooms r ON r.id = t.room_id
          LEFT JOIN kosts k ON k.id = r.kost_id
-        WHERE p.id = ?`, [paymentId]);
+        WHERE p.id = ? AND o.active = 1`, [paymentId]);
     if (!rows.length) return null;
     const row = rows[0];
     if (row.status !== "paid") return null;
@@ -810,7 +825,7 @@ async function runDailyChecks(now = new Date()) {
        JOIN tenants t ON t.id = p.tenant_id
        LEFT JOIN rooms r ON r.id = t.room_id
        LEFT JOIN kosts k ON k.id = r.kost_id
-      WHERE p.status = 'unpaid' AND p.due_date IS NOT NULL`);
+      WHERE p.status = 'unpaid' AND p.due_date IS NOT NULL AND o.active = 1`);
 
   let sent = 0, dryRun = 0, failed = 0;
   for (const row of rows) {
@@ -845,7 +860,7 @@ async function runDailyChecks(now = new Date()) {
        LEFT JOIN rooms r ON r.id = t.room_id
        LEFT JOIN kosts k ON k.id = r.kost_id
       WHERE p.status = 'unpaid' AND p.due_date IS NOT NULL
-        AND t.active = 1 AND o.tenant_reminders_enabled = 1`);
+        AND t.active = 1 AND o.active = 1 AND o.tenant_reminders_enabled = 1`);
 
   let tSent = 0, tDryRun = 0, tFailed = 0, tSkipped = 0;
   for (const row of tenantRows) {
@@ -1053,6 +1068,7 @@ ${FAVICON}
   .btn:active { transform: translateY(1px); }
   .btn:focus-visible { outline: none; box-shadow: var(--ring); }
   .btn.secondary { background: #f3ecdd; color: #4a3a28; }
+  .btn.danger{background:#b3261e;color:#fff;}
   .btn.secondary:hover { background: #e9dfc9; }
   .btn.wa { background: #20bd5a; color: #04330f; }
   .btn.wa:hover { background: #1aa64e; }
@@ -2070,18 +2086,40 @@ async function settingsPage(session, message) {
 
 async function adminPage(session, message) {
   const owners = await dbQuery(
-    `SELECT o.id, o.name, o.whatsapp, o.created_at, o.reminder_offset_days,
+    `SELECT o.id, o.name, o.whatsapp, o.created_at, o.reminder_offset_days, o.active,
             (SELECT COUNT(*) FROM kosts k WHERE k.owner_id = o.id) AS kost_count,
             (SELECT COUNT(*) FROM rooms r WHERE r.owner_id = o.id) AS room_count,
-            (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id AND t.active = 1) AS tenant_count
+            (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id AND t.active = 1) AS tenant_count,
+            (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id) AS tenant_total,
+            (SELECT COUNT(*) FROM payments p WHERE p.owner_id = o.id) AS payment_count,
+            (SELECT COUNT(*) FROM notifications_log n WHERE n.owner_id = o.id) AS notif_count
        FROM owners o ORDER BY o.created_at`);
   const pendingReq = await dbQuery(
     "SELECT COUNT(*) AS n FROM access_requests WHERE status = 'pending'");
-  const items = owners.map((o) => `
+  const items = owners.map((o) => {
+    const isActive = Number(o.active) === 1;
+    const empty = !o.kost_count && !o.room_count && !o.tenant_total &&
+      !o.payment_count && !o.notif_count;
+    const toggleForm = isActive
+      ? `<form method="post" action="/admin/owners/deactivate" class="inline" onsubmit="return confirm('Nonaktifkan akun ${esc(o.name)}? Pemilik tidak bisa login dan pengingat otomatis berhenti. Data tidak dihapus.');">
+           <input type="hidden" name="owner_id" value="${o.id}">
+           <button class="btn secondary small" type="submit">Nonaktifkan</button></form>`
+      : `<form method="post" action="/admin/owners/activate" class="inline">
+           <input type="hidden" name="owner_id" value="${o.id}">
+           <button class="btn secondary small" type="submit">Aktifkan</button></form>`;
+    const deleteForm = empty
+      ? `<form method="post" action="/admin/owners/delete" class="inline" onsubmit="return confirm('Hapus permanen akun ${esc(o.name)} (WA ${esc(o.whatsapp)})? Akun kosong ini dan permintaan akses terkait akan dihapus dan tidak bisa dikembalikan.');">
+           <input type="hidden" name="owner_id" value="${o.id}">
+           <input type="hidden" name="confirm" value="1">
+           <button class="btn danger small" type="submit">Hapus</button></form>`
+      : `<span class="muted" title="Akun berisi data tidak bisa dihapus; nonaktifkan saja.">Hapus tidak tersedia (ada data)</span>`;
+    return `
     <div class="item"><div class="row">
-      <div><strong>${esc(o.name)}</strong><br><span class="muted">WA ${esc(o.whatsapp)} • pengingat ${offsetLabel(o.reminder_offset_days)}</span></div>
+      <div><strong>${esc(o.name)}</strong> <span class="badge ${isActive ? "paid" : "overdue"}">${isActive ? "Aktif" : "Nonaktif"}</span><br><span class="muted">WA ${esc(o.whatsapp)} • pengingat ${offsetLabel(o.reminder_offset_days)}</span></div>
       <span class="muted">${o.kost_count} kost • ${o.room_count} kamar • ${o.tenant_count} penyewa aktif</span>
-    </div></div>`).join("");
+    </div>
+    <div class="row" style="margin-top:10px; gap:8px; flex-wrap:wrap;">${toggleForm}${deleteForm}</div></div>`;
+  }).join("");
   const provider = activeWaProvider();
   return layout("Admin", session, `
     <h2>Admin — Pemilik Kost</h2>
@@ -2165,15 +2203,22 @@ async function handleLogin(req, res) {
   // non-empty ADMIN_PASSWORD is actually configured. Before, the
   // variable defaulted to "", so a deployment missing it would have
   // accepted an empty submitted password as the admin.
-  if (ADMIN_WHATSAPP && ADMIN_PASSWORD && whatsapp === ADMIN_WHATSAPP && password === ADMIN_PASSWORD) {
+  if (ADMIN_WHATSAPP && ADMIN_PASSWORD && whatsapp === ADMIN_WHATSAPP && constantTimeEqual(password, ADMIN_PASSWORD)) {
     resetLoginGuard(whatsapp);
     const cookie = signSession({ uid: 0, role: "admin", name: "Admin", exp: Date.now() + SESSION_TTL_MS });
     res.writeHead(302, { Location: "/admin", "Set-Cookie": sessionCookie(cookie) });
     return res.end();
   }
 
-  const rows = await dbQuery("SELECT id, name, password_hash FROM owners WHERE whatsapp = ?", [whatsapp]);
+  const rows = await dbQuery("SELECT id, name, password_hash, active FROM owners WHERE whatsapp = ?", [whatsapp]);
   const owner = rows[0];
+  if (owner && verifyPassword(password, owner.password_hash) && Number(owner.active) !== 1) {
+    // Correct password but deactivated by admin: say so plainly (the
+    // credential holder already proved who they are) and do not count
+    // it as a failed-login attempt.
+    return sendHtml(res, 403, loginPage(
+      "Akun Anda dinonaktifkan oleh admin. Hubungi admin untuk mengaktifkannya kembali."));
+  }
   if (owner && verifyPassword(password, owner.password_hash)) {
     resetLoginGuard(whatsapp);
     const cookie = signSession({ uid: owner.id, role: "owner", name: owner.name, exp: Date.now() + SESSION_TTL_MS });
@@ -2342,6 +2387,63 @@ async function handleCreateOwner(req, res, session) {
       await dbExecute("INSERT INTO owners (name, whatsapp, password_hash) VALUES (?, ?, ?)",
         [name, whatsapp, hashPassword(password)]);
       message = "Akun pemilik " + name + " berhasil dibuat.";
+    }
+  }
+  return sendHtml(res, 200, await adminPage(session, message));
+}
+
+// v3.4: admin owner controls. Deactivate/activate only flips owners.active
+// (login + automatic WhatsApp messages check it; no data is touched).
+// Delete is deliberately narrow: the account must be completely empty
+// (no kosts/rooms/tenants/payments/notification history) and the form
+// must carry confirm=1 (the admin UI also asks via a confirm dialog).
+// An owner with data can only be deactivated, never silently cascaded.
+async function handleSetOwnerActive(req, res, session, active) {
+  const form = await readBody(req);
+  const ownerId = parseInt(form.get("owner_id"), 10);
+  let message = "Pemilik tidak ditemukan.";
+  if (Number.isInteger(ownerId) && ownerId > 0) {
+    const rows = await dbQuery("SELECT name FROM owners WHERE id = ?", [ownerId]);
+    if (rows.length) {
+      await dbExecute("UPDATE owners SET active = ? WHERE id = ?", [active ? 1 : 0, ownerId]);
+      message = "Akun " + rows[0].name + (active
+        ? " diaktifkan kembali."
+        : " dinonaktifkan. Login dan pengingat otomatis berhenti; data tetap tersimpan.");
+    }
+  }
+  return sendHtml(res, 200, await adminPage(session, message));
+}
+
+async function handleDeleteOwner(req, res, session) {
+  const form = await readBody(req);
+  const ownerId = parseInt(form.get("owner_id"), 10);
+  let message = "Pemilik tidak ditemukan.";
+  if (form.get("confirm") !== "1") {
+    message = "Penghapusan dibatalkan: konfirmasi tidak ada.";
+  } else if (Number.isInteger(ownerId) && ownerId > 0) {
+    const rows = await dbQuery(
+      `SELECT o.name,
+              (SELECT COUNT(*) FROM kosts k WHERE k.owner_id = o.id) AS kost_count,
+              (SELECT COUNT(*) FROM rooms r WHERE r.owner_id = o.id) AS room_count,
+              (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id) AS tenant_count,
+              (SELECT COUNT(*) FROM payments p WHERE p.owner_id = o.id) AS payment_count,
+              (SELECT COUNT(*) FROM notifications_log n WHERE n.owner_id = o.id) AS notif_count
+         FROM owners o WHERE o.id = ?`, [ownerId]);
+    if (rows.length) {
+      const o = rows[0];
+      const total = o.kost_count + o.room_count + o.tenant_count +
+        o.payment_count + o.notif_count;
+      if (total > 0) {
+        message = "Akun " + o.name + " tidak bisa dihapus karena masih berisi data (" +
+          o.kost_count + " kost, " + o.room_count + " kamar, " + o.tenant_count +
+          " penyewa, " + o.payment_count + " tagihan). Nonaktifkan saja.";
+      } else {
+        // Empty account: remove its access-request rows first (they point
+        // at the owner), then the owner row itself.
+        await dbExecute("DELETE FROM access_requests WHERE owner_id = ?", [ownerId]);
+        await dbExecute("DELETE FROM owners WHERE id = ?", [ownerId]);
+        message = "Akun kosong " + o.name + " dan permintaan akses terkait telah dihapus permanen.";
+      }
     }
   }
   return sendHtml(res, 200, await adminPage(session, message));
@@ -2546,6 +2648,15 @@ async function handleRunChecks(req, res) {
 // ---------------------------------------------------------------------------
 
 const server = http.createServer(async (req, res) => {
+  // Security headers on every response (pages, redirects, receipt,
+  // health). setHeader merges with each route's writeHead headers.
+  // frame-ancestors/X-Frame-Options block clickjacking; the CSP is
+  // deliberately limited to framing so inline styles/scripts and
+  // receipt printing are unaffected.
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "same-origin");
   try {
     const url = new URL(req.url, "http://localhost");
     const path = url.pathname;
@@ -2590,9 +2701,26 @@ const server = http.createServer(async (req, res) => {
 
     if (!session) return redirect(res, "/login");
 
+    // v3.4: an owner session is only honoured while the account still
+    // exists and is active, so deactivating/deleting an owner revokes
+    // their already-issued cookie immediately instead of at expiry.
+    if (session.role === "owner") {
+      const rows = await dbQuery("SELECT active FROM owners WHERE id = ?", [session.uid]);
+      if (!rows.length || Number(rows[0].active) !== 1) {
+        res.writeHead(302, {
+          Location: "/login",
+          "Set-Cookie": "kost_session=; HttpOnly; Secure; Path=/; SameSite=Lax; Max-Age=0",
+        });
+        return res.end();
+      }
+    }
+
     if (session.role === "admin") {
       if (path === "/admin" && method === "GET") return sendHtml(res, 200, await adminPage(session));
       if (path === "/admin/owners" && method === "POST") return await handleCreateOwner(req, res, session);
+      if (path === "/admin/owners/deactivate" && method === "POST") return await handleSetOwnerActive(req, res, session, false);
+      if (path === "/admin/owners/activate" && method === "POST") return await handleSetOwnerActive(req, res, session, true);
+      if (path === "/admin/owners/delete" && method === "POST") return await handleDeleteOwner(req, res, session);
       if (path === "/admin/requests" && method === "GET") {
         const flash = url.searchParams.get("k") ? takeFlash(url.searchParams.get("k")) : null;
         return sendHtml(res, 200, await adminRequestsPage(session, flash));
@@ -2652,7 +2780,7 @@ function listenWithRetry(attemptsLeft) {
     }
   });
   server.listen(PORT, "0.0.0.0", () => {
-    console.log("Kost Tracker v3.3.2 listening on port " + PORT);
+    console.log("Kost Tracker v3.4.0 listening on port " + PORT);
   });
 }
 
