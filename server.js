@@ -121,6 +121,8 @@
 
 const http = require("http");
 const crypto = require("crypto");
+const os = require("os");
+const fs = require("fs");
 
 // Load a local .env file (if present) into process.env — some hosts
 // (Botkeep) write environment variables to a .env file in the app directory
@@ -1119,6 +1121,7 @@ ${FAVICON}
   .empty { background: #efede7; color: #6f6a5c; }
 
   /* ---------- Room Map Tiles ---------- */
+  .gridwrap{overflow-x:auto;background:#fff;border:1px solid var(--line);border-radius:14px} table.grid{width:100%;border-collapse:collapse;font-size:13.5px} table.grid th,table.grid td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap} table.grid th{background:#f7f3ea;font-size:12px;text-transform:uppercase;letter-spacing:.04em} .filterbar{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0} .filterbar input,.filterbar select{flex:1;min-width:160px}
   .roomgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 12px; }
   .roomtile {
     border-radius: var(--radius); padding: 16px; border: 1px solid var(--line-soft);
@@ -1766,6 +1769,20 @@ async function dashboardPage(session) {
   const swatches = KOST_COLORS.map((c, i) => `
     <label><input type="radio" name="color" value="${c}" ${i === 0 ? "checked" : ""}><span class="swatch" style="background:${c}"></span></label>`).join("");
 
+  const roomStatus = await dbQuery(
+    `SELECT r.id, r.name, r.price, k.id AS kost_id, k.name AS kost_name,
+            t.name AS tenant_name, t.due_day, p.status AS pay_status, p.due_date
+       FROM rooms r LEFT JOIN kosts k ON k.id=r.kost_id
+       LEFT JOIN tenants t ON t.room_id=r.id AND t.active=1
+       LEFT JOIN payments p ON p.tenant_id=t.id AND p.period=?
+      WHERE r.owner_id=? ORDER BY k.name, r.name`, [period, ownerId]);
+  const rsCounts={empty:0,paid:0,duesoon:0,overdue:0,pending:0};
+  const roomTiles = roomStatus.map((r)=>{
+    if(!r.tenant_name){rsCounts.empty++;return `<a class="roomtile st-empty" href="${r.kost_id?"/kost/"+r.kost_id:"/rooms"}"><div class="rname">${esc(r.name)}</div><div class="rprice">${esc(r.kost_name||"Tanpa kost")} • ${rp(r.price)}</div><span class="badge empty">Kosong</span></a>`;}
+    const b=paymentBadge(r.pay_status,r.due_date,today); rsCounts[b.cls]=(rsCounts[b.cls]||0)+1;
+    const st=b.cls==="paid"?"st-paid":b.cls==="duesoon"?"st-duesoon":b.cls==="overdue"?"st-overdue":"st-pending";
+    return `<a class="roomtile ${st}" href="${r.kost_id?"/kost/"+r.kost_id:"/rooms"}"><div class="rname">${esc(r.name)}</div><div class="rprice">${esc(r.kost_name||"Tanpa kost")} • ${rp(r.price)}</div><span class="badge ${b.cls}">${b.label}</span><div class="rtenant">${esc(r.tenant_name)}<br><span class="muted">tempo tgl ${r.due_day}</span></div></a>`;
+  }).join("");
   const now = new Date();
   const dateLine = now.getDate() + " " + MONTH_NAMES[now.getMonth()] + " " + now.getFullYear();
 
@@ -1781,6 +1798,15 @@ async function dashboardPage(session) {
       <div class="card good"><div class="num">${rp(collected.s)}</div><div class="lbl">Terkumpul Bulan Ini</div></div>
       <div class="card ${overdue.c ? "warn" : ""}"><div class="num">${overdue.c}</div><div class="lbl">Telat Bayar</div></div>
     </div>
+    <h2>Status Kamar — ${esc(periodLabel(period))}</h2>
+    <div class="cards">
+      <div class="card good"><div class="num">${rsCounts.paid}</div><div class="lbl">Lunas</div></div>
+      <div class="card"><div class="num">${rsCounts.pending}</div><div class="lbl">Belum Tempo</div></div>
+      <div class="card"><div class="num">${rsCounts.duesoon}</div><div class="lbl">Jatuh Tempo Dekat</div></div>
+      <div class="card ${rsCounts.overdue?"warn":""}"><div class="num">${rsCounts.overdue}</div><div class="lbl">Telat</div></div>
+      <div class="card"><div class="num">${rsCounts.empty}</div><div class="lbl">Kosong</div></div>
+    </div>
+    ${roomTiles?`<div class="roomgrid">${roomTiles}</div>`:emptyState("Belum ada kamar.")}
     <h2>Kost Saya</h2>
     ${kostCards || emptyState("Belum ada kost. Tambahkan kost pertama Anda di bawah ini — Anda bisa punya beberapa kost di kota berbeda.")}
     <div class="formbox">
@@ -2224,7 +2250,7 @@ async function settingsPage(session, message) {
     ${logItems || emptyState("Belum ada notifikasi tercatat.")}`);
 }
 
-async function adminPage(session, message) {
+async function adminPage(session, message, filter = {}) {
   const owners = await dbQuery(
     `SELECT o.id, o.name, o.whatsapp, o.created_at, o.reminder_offset_days, o.active,
             (SELECT COUNT(*) FROM kosts k WHERE k.owner_id = o.id) AS kost_count,
@@ -2236,7 +2262,10 @@ async function adminPage(session, message) {
        FROM owners o ORDER BY o.created_at`);
   const pendingReq = await dbQuery(
     "SELECT COUNT(*) AS n FROM access_requests WHERE status = 'pending'");
-  const items = owners.map((o) => {
+  const q = String(filter.q||"").toLowerCase(), st = filter.status||"all";
+  const shown = owners.filter(o=>(st==="all"||(st==="active")=== (Number(o.active)===1)) && (!q || (o.name+" "+o.whatsapp).toLowerCase().includes(q)));
+  const totals={owners:owners.length,active:owners.filter(o=>Number(o.active)===1).length,rooms:owners.reduce((a,o)=>a+Number(o.room_count||0),0),tenants:owners.reduce((a,o)=>a+Number(o.tenant_count||0),0)};
+  const items = shown.map((o) => {
     const isActive = Number(o.active) === 1;
     const empty = !o.kost_count && !o.room_count && !o.tenant_total &&
       !o.payment_count && !o.notif_count;
@@ -2253,12 +2282,11 @@ async function adminPage(session, message) {
            <input type="hidden" name="confirm" value="1">
            <button class="btn danger small" type="submit">Hapus</button></form>`
       : `<span class="muted" title="Akun berisi data tidak bisa dihapus; nonaktifkan saja.">Hapus tidak tersedia (ada data)</span>`;
-    return `
-    <div class="item"><div class="row">
-      <div><strong>${esc(o.name)}</strong> <span class="badge ${isActive ? "paid" : "overdue"}">${isActive ? "Aktif" : "Nonaktif"}</span><br><span class="muted">WA ${esc(o.whatsapp)} • pengingat ${offsetLabel(o.reminder_offset_days)}</span></div>
-      <span class="muted">${o.kost_count} kost • ${o.room_count} kamar • ${o.tenant_count} penyewa aktif</span>
-    </div>
-    <div class="row" style="margin-top:10px; gap:8px; flex-wrap:wrap;">${toggleForm}${deleteForm}</div></div>`;
+    return `<tr><td><strong>${esc(o.name)}</strong><br><span class="muted">WA ${esc(o.whatsapp)}</span></td>
+      <td><span class="badge ${isActive ? "paid" : "overdue"}">${isActive ? "Aktif" : "Nonaktif"}</span></td>
+      <td>${o.kost_count}</td><td>${o.room_count}</td><td>${o.tenant_count}</td>
+      <td>${esc(offsetLabel(o.reminder_offset_days))}</td>
+      <td><div style="display:flex;gap:6px;flex-wrap:wrap;">${toggleForm}${deleteForm}</div></td></tr>`;
   }).join("");
   const provider = activeWaProvider();
   return layout("Admin", session, `
@@ -2268,7 +2296,9 @@ async function adminPage(session, message) {
       <span class="badge ${provider ? "paid" : "pending"}">${provider ? "Aktif: " + provider : "Dry-run (belum diatur)"}</span></div></div>
     <div class="item"><div class="row"><div>Permintaan akses menunggu: <strong>${Number(pendingReq[0].n)}</strong></div>
       <a class="btn secondary small" href="/admin/requests">Lihat Permintaan</a></div></div>
-    ${items || emptyState("Belum ada pemilik terdaftar.")}
+    <div class="cards"><div class="card"><div class="num">${totals.owners}</div><div class="lbl">Pemilik</div></div><div class="card good"><div class="num">${totals.active}</div><div class="lbl">Aktif</div></div><div class="card"><div class="num">${totals.rooms}</div><div class="lbl">Total Kamar</div></div><div class="card"><div class="num">${totals.tenants}</div><div class="lbl">Penyewa Aktif</div></div></div>
+    <form method="get" action="/admin" class="filterbar"><input name="q" value="${esc(filter.q||"")}" placeholder="Cari nama / WhatsApp"><select name="status"><option value="all"${st==="all"?" selected":""}>Semua status</option><option value="active"${st==="active"?" selected":""}>Aktif</option><option value="inactive"${st==="inactive"?" selected":""}>Nonaktif</option></select><button class="btn secondary" type="submit">Filter</button></form>
+    ${items?`<div class="gridwrap"><table class="grid"><thead><tr><th>Pemilik</th><th>Status</th><th>Kost</th><th>Kamar</th><th>Penyewa</th><th>Pengingat</th><th>Aksi</th></tr></thead><tbody>${items}</tbody></table></div>`:emptyState("Tidak ada pemilik cocok filter.")}
     <h2>Buat Akun Pemilik</h2>
     <div class="formbox">
       <form method="post" action="/admin/owners">
@@ -2766,21 +2796,52 @@ async function handleSetRequestWhatsapp(req, res) {
 
 // Protected on-demand trigger for an external scheduler (e.g. cron-job.org).
 // Only exists when CRON_SECRET is set; constant-shape behavior otherwise.
+function cronSecretOk(req) {
+  if (!CRON_SECRET) return false;
+  const given = req.headers["x-cron-secret"] || "";
+  const a = Buffer.from(String(given));
+  const b = Buffer.from(CRON_SECRET);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 async function handleRunChecks(req, res) {
   if (!CRON_SECRET) {
     res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
     return res.end("Tidak ditemukan");
   }
-  const given = req.headers["x-cron-secret"] || "";
-  const a = Buffer.from(String(given));
-  const b = Buffer.from(CRON_SECRET);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+  if (!cronSecretOk(req)) {
     res.writeHead(403, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({ ok: false, error: "forbidden" }));
   }
   const summary = await runDailyChecks();
   res.writeHead(200, { "Content-Type": "application/json" });
   return res.end(JSON.stringify({ ok: true, ...summary }));
+}
+
+// Authenticated host usage for Company Map (same CRON_SECRET gate).
+// Returns load/mem/disk/uptime only — no tenant or config data.
+function handleHostMetrics(req, res) {
+  if (!CRON_SECRET) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    return res.end("Tidak ditemukan");
+  }
+  if (!cronSecretOk(req)) {
+    res.writeHead(403, { "Content-Type": "application/json" });
+    return res.end(JSON.stringify({ ok: false, error: "forbidden" }));
+  }
+  const total = os.totalmem(), free = os.freemem();
+  let disk = null;
+  try {
+    const st = fs.statfsSync("/");
+    disk = { usedPct: Math.round((1 - st.bavail / st.blocks) * 100),
+             totalGb: Math.round(st.blocks * st.bsize / 1073741824) };
+  } catch {}
+  res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  return res.end(JSON.stringify({ ok: true,
+    load1: os.loadavg()[0].toFixed(2), cpus: os.cpus().length,
+    memUsedPct: Math.round((1 - free / total) * 100),
+    memTotalGb: (total / 1073741824).toFixed(1),
+    disk, uptimeDays: +(os.uptime() / 86400).toFixed(2) }));
 }
 
 // ---------------------------------------------------------------------------
@@ -2809,6 +2870,10 @@ const server = http.createServer(async (req, res) => {
 
     if (path === "/internal/run-checks" && method === "POST") {
       return await handleRunChecks(req, res);
+    }
+
+    if (path === "/internal/host-metrics" && method === "GET") {
+      return handleHostMetrics(req, res);
     }
 
     if (path === "/login" && method === "GET") {
@@ -2856,7 +2921,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (session.role === "admin") {
-      if (path === "/admin" && method === "GET") return sendHtml(res, 200, await adminPage(session));
+      if (path === "/admin" && method === "GET") return sendHtml(res, 200, await adminPage(session, null, {q:url.searchParams.get("q")||"",status:url.searchParams.get("status")||"all"}));
       if (path === "/admin/owners" && method === "POST") return await handleCreateOwner(req, res, session);
       if (path === "/admin/owners/deactivate" && method === "POST") return await handleSetOwnerActive(req, res, session, false);
       if (path === "/admin/owners/activate" && method === "POST") return await handleSetOwnerActive(req, res, session, true);
