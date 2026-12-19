@@ -196,12 +196,12 @@ function hashPw(pw) {
   res = await fetch(base + "/login");
   const lbody = await res.text();
   const heroUris = jpegUris(lbody);
-  check("v3.2 login: hero photo data-URI + warm dark overlay on main.auth",
+  check("unslop login: hero photo data-URI + single scrim on main.auth",
     res.status === 200 && heroUris.length === 1 &&
-    lbody.includes("main.auth { background-image: radial-gradient(circle at 50% 35%, rgba(20,54,34,.28)") &&
+    lbody.includes("main.auth { background-image: linear-gradient(160deg, rgba(12,34,21,.72), rgba(7,24,15,.88))") &&
     lbody.includes('url("data:image/jpeg;base64,'));
-  check("v3.2 login: card keeps near-opaque surface + backdrop blur",
-    lbody.includes(".authcard { background: rgba(255,253,249,.93); backdrop-filter: blur(16px);"));
+  check("unslop login: solid card, no glass/backdrop blur, no authpill",
+    !lbody.includes("backdrop-filter") && !lbody.includes("authpill"));
   check("v3.2.1 login: auth backdrop spans the full viewport (unconstrained main, 100dvh, cover)",
     lbody.includes("max-width: none; margin: 0; width: 100%; min-height: 100vh; min-height: 100dvh;") &&
     lbody.includes("background-size: cover; background-position: center; background-attachment: fixed;") &&
@@ -213,12 +213,9 @@ function hashPw(pw) {
   res = await fetch(base + "/", { headers: { Cookie: cookie } });
   const dbody = await res.text();
   const headerUris = jpegUris(dbody);
-  check("v3.2 dashboard: facade photo data-URI inside header band under gradient",
-    res.status === 200 && headerUris.length === 1 &&
-    dbody.includes("header { background-image: linear-gradient(125deg, rgba(8,66,38,.94)") &&
-    dbody.includes('url("data:image/jpeg;base64,'));
-  check("v3.2: hero and header photos are different images",
-    heroUris.length === 1 && headerUris.length === 1 && heroUris[0] !== headerUris[0]);
+  check("unslop dashboard: solid header, no photo band shipped to auth pages",
+    res.status === 200 && headerUris.length === 0 &&
+    dbody.includes("background: #0a5430;"));
   check("v3.1 markers on dashboard: sticky header, brandmark, kostcard",
     dbody.includes("position: sticky; top: 0; z-index: 20;") && dbody.includes('class="brandmark"') &&
     dbody.includes('class="kostcard"'));
@@ -294,8 +291,9 @@ function hashPw(pw) {
   check("v3.3 landing: both CTAs present (Minta Akses + Masuk)",
     landBody.includes('href="/minta-akses"') && landBody.includes('href="/login"'));
   check("v3.3 landing: benefit copy present",
-    landBody.includes("satu dashboard") && landBody.includes("Pengingat WhatsApp otomatis") &&
-    landBody.includes("Kwitansi digital") && landBody.includes("okupansi"));
+    landBody.includes("3 hari dan 1 hari sebelum jatuh tempo") &&
+    landBody.includes("Kwitansi digital bernomor") && landBody.includes("Okupansi") &&
+    landBody.includes("BCA \u2022\u2022\u2022\u2022") && !landBody.includes("1234567890"));
   check("v3.3 landing: Cara Kerja + sample reminder/kwitansi + privacy line",
     landBody.includes("Cara Kerja") && landBody.includes("Ini pengingat pembayaran dari Kost Melati") &&
     landBody.includes("KWITANSI / BUKTI PEMBAYARAN") && landBody.includes("tidak ada pesan promosi"));
