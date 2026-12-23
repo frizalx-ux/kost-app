@@ -5,7 +5,7 @@ const { spawnSync } = require("child_process");
 const suites = ["smoke-waha.js", "smoke-dryrun.js", "smoke-migrate.js", "smoke-v1.js",
   "smoke-security.js", "smoke-security-global.js",
   "smoke-security-v332.js", "smoke-security-admin.js",
-  "smoke-owner-controls.js", "smoke-p1.js"];
+  "smoke-owner-controls.js", "smoke-p1.js", "smoke-pending-features.js", "smoke-public-booking.js"];
 let failed = 0;
 for (const suite of suites) {
   console.log("\n=== " + suite + " ===");

@@ -116,3 +116,69 @@ CREATE TABLE IF NOT EXISTS access_requests(
     decided_at TEXT,
     owner_id INTEGER REFERENCES owners(id)
 );
+
+-- v3.5 pending Brainstorm features. payments gain received_amount,
+-- reconciliation_note, reconciled_at in server migration.
+CREATE TABLE IF NOT EXISTS maintenance_requests(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES owners(id),
+    kost_id INTEGER REFERENCES kosts(id),
+    room_id INTEGER REFERENCES rooms(id),
+    tenant_id INTEGER REFERENCES tenants(id),
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    status TEXT NOT NULL DEFAULT 'open',
+    resolution_note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    resolved_at TEXT
+);
+CREATE TABLE IF NOT EXISTS bulk_notification_queue(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES owners(id),
+    payment_id INTEGER NOT NULL REFERENCES payments(id),
+    tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+    target TEXT NOT NULL,
+    message TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    provider TEXT,
+    error TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    scheduled_at TEXT NOT NULL,
+    sent_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- v3.6 public listing and booking. Public exposure is opt-in:
+-- kosts.public_enabled, kosts.public_description;
+-- rooms.room_type, description, facilities, photo_url, photo_mime,
+-- photo_data, public_enabled, deposit_amount, electricity_fee;
+-- payments.utility_amount.
+CREATE TABLE IF NOT EXISTS bookings(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES owners(id),
+    kost_id INTEGER REFERENCES kosts(id), room_id INTEGER NOT NULL REFERENCES rooms(id),
+    applicant_name TEXT NOT NULL, applicant_whatsapp TEXT NOT NULL, move_in_date TEXT NOT NULL,
+    duration_months INTEGER NOT NULL DEFAULT 1, monthly_price INTEGER NOT NULL,
+    electricity_fee INTEGER NOT NULL DEFAULT 0, deposit_amount INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending_payment', token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL, tenant_id INTEGER REFERENCES tenants(id),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS payment_submissions(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES owners(id),
+    booking_id INTEGER REFERENCES bookings(id), payment_id INTEGER REFERENCES payments(id),
+    method TEXT NOT NULL, amount INTEGER NOT NULL, payer_name TEXT NOT NULL DEFAULT '',
+    reference TEXT NOT NULL DEFAULT '', proof_name TEXT NOT NULL DEFAULT '',
+    proof_mime TEXT NOT NULL DEFAULT '', proof_data TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending', review_note TEXT NOT NULL DEFAULT '',
+    reviewed_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS contracts(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES owners(id),
+    booking_id INTEGER NOT NULL UNIQUE REFERENCES bookings(id), contract_no TEXT NOT NULL UNIQUE,
+    body TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'pending_acceptance', accepted_name TEXT NOT NULL DEFAULT '',
+    accepted_at TEXT, accepted_ip_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);

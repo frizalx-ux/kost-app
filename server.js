@@ -166,6 +166,8 @@ const WAHA_BASE_URL = (process.env.WAHA_BASE_URL || "").replace(/\/$/, "");
 const WAHA_API_KEY = process.env.WAHA_API_KEY || "";
 const WAHA_SESSION = process.env.WAHA_SESSION || "default";
 const CRON_SECRET = process.env.CRON_SECRET || "";
+const PAYMENT_GATEWAY_PROVIDER = (process.env.PAYMENT_GATEWAY_PROVIDER || "").trim().toLowerCase();
+const PAYMENT_GATEWAY_SECRET = process.env.PAYMENT_GATEWAY_SECRET || "";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly tick; the check itself is date-based + deduped
 
@@ -478,6 +480,62 @@ const SCHEMA_STATEMENTS = [
      decided_at TEXT,
      owner_id INTEGER REFERENCES owners(id)
    )`,
+  `CREATE TABLE IF NOT EXISTS maintenance_requests(
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     owner_id INTEGER NOT NULL REFERENCES owners(id),
+     kost_id INTEGER REFERENCES kosts(id),
+     room_id INTEGER REFERENCES rooms(id),
+     tenant_id INTEGER REFERENCES tenants(id),
+     title TEXT NOT NULL,
+     description TEXT NOT NULL DEFAULT '',
+     priority TEXT NOT NULL DEFAULT 'normal',
+     status TEXT NOT NULL DEFAULT 'open',
+     resolution_note TEXT NOT NULL DEFAULT '',
+     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+     updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+     resolved_at TEXT
+   )`,
+  `CREATE TABLE IF NOT EXISTS bulk_notification_queue(
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     owner_id INTEGER NOT NULL REFERENCES owners(id),
+     payment_id INTEGER NOT NULL REFERENCES payments(id),
+     tenant_id INTEGER NOT NULL REFERENCES tenants(id),
+     target TEXT NOT NULL,
+     message TEXT NOT NULL,
+     status TEXT NOT NULL DEFAULT 'queued',
+     provider TEXT,
+     error TEXT NOT NULL DEFAULT '',
+     attempts INTEGER NOT NULL DEFAULT 0,
+     scheduled_at TEXT NOT NULL,
+     sent_at TEXT,
+     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+   )`,
+  `CREATE TABLE IF NOT EXISTS bookings(
+     id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES owners(id),
+     kost_id INTEGER REFERENCES kosts(id), room_id INTEGER NOT NULL REFERENCES rooms(id),
+     applicant_name TEXT NOT NULL, applicant_whatsapp TEXT NOT NULL, move_in_date TEXT NOT NULL,
+     duration_months INTEGER NOT NULL DEFAULT 1, monthly_price INTEGER NOT NULL,
+     electricity_fee INTEGER NOT NULL DEFAULT 0, deposit_amount INTEGER NOT NULL DEFAULT 0,
+     status TEXT NOT NULL DEFAULT 'pending_payment', token_hash TEXT NOT NULL UNIQUE,
+     expires_at TEXT NOT NULL, tenant_id INTEGER REFERENCES tenants(id),
+     created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+   )`,
+  `CREATE TABLE IF NOT EXISTS payment_submissions(
+     id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES owners(id),
+     booking_id INTEGER REFERENCES bookings(id), payment_id INTEGER REFERENCES payments(id),
+     method TEXT NOT NULL, amount INTEGER NOT NULL, payer_name TEXT NOT NULL DEFAULT '',
+     reference TEXT NOT NULL DEFAULT '', proof_name TEXT NOT NULL DEFAULT '',
+     proof_mime TEXT NOT NULL DEFAULT '', proof_data TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL DEFAULT 'pending', review_note TEXT NOT NULL DEFAULT '',
+     reviewed_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+   )`,
+  `CREATE TABLE IF NOT EXISTS contracts(
+     id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES owners(id),
+     booking_id INTEGER NOT NULL UNIQUE REFERENCES bookings(id), contract_no TEXT NOT NULL UNIQUE,
+     body TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending_acceptance',
+     accepted_name TEXT NOT NULL DEFAULT '', accepted_at TEXT, accepted_ip_hash TEXT NOT NULL DEFAULT '',
+     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+   )`,
 ];
 
 async function addColumnIfMissing(table, column, ddl) {
@@ -547,8 +605,26 @@ async function migrate() {
     "active INTEGER NOT NULL DEFAULT 1");
   await addColumnIfMissing("payments", "due_date", "due_date TEXT");
   await addColumnIfMissing("payments", "paid_at", "paid_at TEXT");
+  await addColumnIfMissing("payments", "received_amount",
+    "received_amount INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing("payments", "reconciliation_note",
+    "reconciliation_note TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing("payments", "reconciled_at", "reconciled_at TEXT");
   await addColumnIfMissing("notifications_log", "provider",
     "provider TEXT NOT NULL DEFAULT 'dry_run'");
+  await addColumnIfMissing("kosts", "public_enabled", "public_enabled INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing("kosts", "public_description", "public_description TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing("rooms", "room_type", "room_type TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing("rooms", "description", "description TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing("rooms", "facilities", "facilities TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing("rooms", "photo_url", "photo_url TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing("rooms", "photo_mime", "photo_mime TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing("rooms", "photo_data", "photo_data TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing("rooms", "public_enabled", "public_enabled INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing("rooms", "deposit_amount", "deposit_amount INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing("rooms", "electricity_fee", "electricity_fee INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing("payments", "utility_amount", "utility_amount INTEGER NOT NULL DEFAULT 0");
+  await dbExecute("UPDATE bookings SET status='expired', updated_at=datetime('now') WHERE status='pending_payment' AND expires_at < datetime('now')");
   await migrateNotificationsLogV3();
   // Backfill due_date for any legacy payment rows that predate the column.
   await dbExecute(
@@ -556,6 +632,9 @@ async function migrate() {
         SET due_date = period || '-' || printf('%02d',
               (SELECT due_day FROM tenants WHERE tenants.id = payments.tenant_id))
       WHERE due_date IS NULL`);
+  await dbExecute(
+    `UPDATE payments SET received_amount=amount
+      WHERE status='paid' AND COALESCE(received_amount,0)=0`);
   await backfillDefaultKosts();
 }
 
@@ -595,8 +674,8 @@ async function backfillDefaultKosts() {
 // due_date is the tenant's due_day within that period. Returns rows created.
 async function ensurePaymentsForPeriod(ownerId, period) {
   const sql =
-    `INSERT OR IGNORE INTO payments (owner_id, tenant_id, period, amount, status, due_date)
-     SELECT t.owner_id, t.id, ?, r.price, 'unpaid', ? || '-' || printf('%02d', t.due_day)
+    `INSERT OR IGNORE INTO payments (owner_id, tenant_id, period, amount, status, due_date, utility_amount)
+     SELECT t.owner_id, t.id, ?, r.price + COALESCE(r.electricity_fee,0), 'unpaid', ? || '-' || printf('%02d', t.due_day), COALESCE(r.electricity_fee,0)
        FROM tenants t
        JOIN rooms r ON r.id = t.room_id
        JOIN owners o ON o.id = t.owner_id
@@ -942,8 +1021,8 @@ function layout(title, session, content) {
   const nav = session ? `
     <nav aria-label="Menu utama">
       ${session.role === "admin"
-        ? `<a href="/admin">Admin</a><a href="/admin/requests">Permintaan Akses</a>`
-        : `<a href="/">Dashboard</a><a href="/rooms">Kamar</a><a href="/tenants">Penyewa</a><a href="/payments">Pembayaran</a><a href="/settings">Pengaturan</a>`}
+        ? `<a href="/admin">Admin</a><a href="/admin/inventory">Inventaris Kost</a><a href="/admin/requests">Permintaan Akses</a>`
+        : `<a href="/">Dashboard</a><a href="/rooms">Kamar</a><a href="/tenants">Penyewa</a><a href="/payments">Pembayaran</a><a href="/reconciliation">Rekonsiliasi</a><a href="/timeline">Timeline</a><a href="/maintenance">Perawatan</a><a href="/listing">Listing & Booking</a><a href="/bulk-notifications">Notifikasi Massal</a><a href="/settings">Pengaturan</a>`}
       <form method="post" action="/logout" class="inline nav-logout"><button type="submit" class="linkbtn">Keluar (${esc(session.name)})</button></form>
     </nav>` : "";
 
@@ -1233,6 +1312,15 @@ ${FAVICON}
   .privacy-note { font-size: 12px; color: var(--muted); text-align: left; margin: 14px 0 0; line-height: 1.55; }
   .hp { position: absolute !important; left: -9999px !important; top: -9999px; width: 1px; height: 1px; opacity: 0; }
   a:focus-visible { outline: none; box-shadow: var(--ring); border-radius: 6px; }
+  .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+  .recon-form { display:grid; grid-template-columns:130px 170px auto; gap:6px; align-items:center; }
+  .recon-form input { min-height:40px; }
+  .timeline-track { height:10px; background:#efe3cf; border-radius:999px; overflow:hidden; margin-top:12px; }
+  .timeline-track span { display:block; height:100%; background:#0e7a43; border-radius:999px; }
+  .bulk-list { display:grid; gap:8px; max-height:360px; overflow:auto; padding-right:2px; }
+  .bulk-choice { display:flex; gap:10px; align-items:flex-start; background:var(--surface-warm); border:1px solid var(--line-soft); border-radius:11px; padding:11px 12px; margin:0; cursor:pointer; }
+  .bulk-choice input { margin-top:3px; flex:none; }
+  @media (max-width:640px) { .recon-form { grid-template-columns:1fr; } }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
 </style>
 ${bgStyle}
@@ -2227,6 +2315,462 @@ async function settingsPage(session, message) {
     ${logItems || emptyState("Belum ada notifikasi tercatat.")}`);
 }
 
+
+// ---------------------------------------------------------------------------
+// Pending Brainstorm features (2026-12-21): admin inventory, payment
+// reconciliation, rent collection timeline, maintenance queue, approval
+// gated bulk WhatsApp queue, and revenue CSV. Every owner query is scoped
+// by session.uid; admin inventory is admin-role only.
+// ---------------------------------------------------------------------------
+
+function validPeriod(v) { return /^\d{4}-(0[1-9]|1[0-2])$/.test(String(v || "")); }
+function csvCell(v) {
+  let s = String(v == null ? "" : v);
+  if (/^[=+\-@]/.test(s)) s = "'" + s;
+  return '"' + s.replace(/"/g, '""') + '"';
+}
+function reconciliationState(p) {
+  const received = Number(p.received_amount || 0), amount = Number(p.amount || 0);
+  if (received > amount) return { cls: "duesoon", label: "Lebih bayar" };
+  if (received === amount && amount > 0) return { cls: "paid", label: "Cocok" };
+  if (received > 0) return { cls: "overdue", label: "Kurang bayar" };
+  return { cls: "pending", label: "Belum diterima" };
+}
+
+async function adminInventoryPage(session, filter = {}) {
+  const period = currentPeriod(), today = todayISO();
+  const rows = await dbQuery(
+    `SELECT k.id, k.name, k.city, k.address, o.id AS owner_id, o.name AS owner_name,
+            o.whatsapp AS owner_wa, o.active AS owner_active,
+            (SELECT COUNT(*) FROM rooms r WHERE r.kost_id=k.id AND r.owner_id=k.owner_id) AS room_count,
+            (SELECT COUNT(*) FROM rooms r WHERE r.kost_id=k.id AND r.owner_id=k.owner_id
+               AND EXISTS (SELECT 1 FROM tenants t WHERE t.room_id=r.id AND t.owner_id=k.owner_id AND t.active=1)) AS occupied_count,
+            (SELECT COUNT(*) FROM tenants t JOIN rooms r ON r.id=t.room_id
+              WHERE r.kost_id=k.id AND t.owner_id=k.owner_id AND t.active=1) AS tenant_count,
+            (SELECT COALESCE(SUM(p.received_amount),0) FROM payments p
+               JOIN tenants t ON t.id=p.tenant_id JOIN rooms r ON r.id=t.room_id
+              WHERE r.kost_id=k.id AND p.owner_id=k.owner_id AND p.period=?) AS collected,
+            (SELECT COUNT(*) FROM payments p
+               JOIN tenants t ON t.id=p.tenant_id JOIN rooms r ON r.id=t.room_id
+              WHERE r.kost_id=k.id AND p.owner_id=k.owner_id AND p.status='unpaid' AND p.due_date<?) AS overdue_count,
+            (SELECT COUNT(*) FROM maintenance_requests m
+              WHERE m.kost_id=k.id AND m.owner_id=k.owner_id AND m.status IN ('open','in_progress')) AS maintenance_open
+       FROM kosts k JOIN owners o ON o.id=k.owner_id
+      ORDER BY o.name, k.name`, [period, today]);
+  const q = String(filter.q || "").toLowerCase(), occ = filter.occupancy || "all";
+  const shown = rows.filter((r) => {
+    const empty = Number(r.room_count) - Number(r.occupied_count);
+    const occOk = occ === "all" || (occ === "full" && empty === 0 && Number(r.room_count) > 0) ||
+      (occ === "has-empty" && empty > 0) || (occ === "no-rooms" && Number(r.room_count) === 0);
+    return occOk && (!q || (r.name + " " + r.city + " " + r.owner_name + " " + r.owner_wa).toLowerCase().includes(q));
+  });
+  const totals = rows.reduce((a, r) => ({
+    kosts: a.kosts + 1, rooms: a.rooms + Number(r.room_count || 0),
+    occupied: a.occupied + Number(r.occupied_count || 0),
+    collected: a.collected + Number(r.collected || 0),
+    overdue: a.overdue + Number(r.overdue_count || 0),
+    maintenance: a.maintenance + Number(r.maintenance_open || 0),
+  }), { kosts: 0, rooms: 0, occupied: 0, collected: 0, overdue: 0, maintenance: 0 });
+  const items = shown.map((r) => {
+    const empty = Number(r.room_count) - Number(r.occupied_count);
+    return `<tr><td><strong>${esc(r.name)}</strong><br><span class="muted">${esc(r.city || "Kota belum diisi")}${r.address ? " • " + esc(r.address) : ""}</span></td>
+      <td>${esc(r.owner_name)}<br><span class="muted">WA ${esc(r.owner_wa)}</span><br><span class="badge ${Number(r.owner_active) ? "paid" : "overdue"}">${Number(r.owner_active) ? "Aktif" : "Nonaktif"}</span></td>
+      <td>${r.room_count}</td><td>${r.occupied_count}</td><td>${empty}</td><td>${r.tenant_count}</td>
+      <td>${rp(r.collected)}</td><td>${r.overdue_count}</td><td>${r.maintenance_open}</td></tr>`;
+  }).join("");
+  return layout("Inventaris Kost", session, `
+    <h2>Admin: Inventaris Kost</h2>
+    <p class="muted">Data langsung dari semua pemilik. Terkumpul memakai nominal yang benar-benar diterima pada ${esc(periodLabel(period))}.</p>
+    <div class="cards">
+      <div class="card"><div class="num">${totals.kosts}</div><div class="lbl">Total Kost</div></div>
+      <div class="card"><div class="num">${totals.rooms}</div><div class="lbl">Total Kamar</div></div>
+      <div class="card good"><div class="num">${totals.occupied}</div><div class="lbl">Terisi</div></div>
+      <div class="card"><div class="num">${totals.rooms - totals.occupied}</div><div class="lbl">Kosong</div></div>
+      <div class="card good"><div class="num">${rp(totals.collected)}</div><div class="lbl">Diterima Bulan Ini</div></div>
+      <div class="card ${totals.overdue ? "warn" : ""}"><div class="num">${totals.overdue}</div><div class="lbl">Tagihan Telat</div></div>
+      <div class="card ${totals.maintenance ? "warn" : ""}"><div class="num">${totals.maintenance}</div><div class="lbl">Perawatan Terbuka</div></div>
+    </div>
+    <form method="get" action="/admin/inventory" class="filterbar">
+      <input name="q" value="${esc(filter.q || "")}" placeholder="Cari kost, kota, pemilik, WhatsApp" aria-label="Cari inventaris">
+      <select name="occupancy" aria-label="Filter okupansi">
+        <option value="all"${occ === "all" ? " selected" : ""}>Semua okupansi</option>
+        <option value="full"${occ === "full" ? " selected" : ""}>Penuh</option>
+        <option value="has-empty"${occ === "has-empty" ? " selected" : ""}>Ada kamar kosong</option>
+        <option value="no-rooms"${occ === "no-rooms" ? " selected" : ""}>Belum ada kamar</option>
+      </select><button class="btn secondary" type="submit">Filter</button>
+    </form>
+    ${items ? `<div class="gridwrap"><table class="grid"><thead><tr><th>Kost</th><th>Pemilik</th><th>Kamar</th><th>Terisi</th><th>Kosong</th><th>Penyewa</th><th>Diterima</th><th>Telat</th><th>Perawatan</th></tr></thead><tbody>${items}</tbody></table></div>` : emptyState("Tidak ada kost cocok filter.")}`);
+}
+
+async function reconciliationPage(session, period, message) {
+  if (!validPeriod(period)) period = currentPeriod();
+  await ensurePaymentsForPeriod(session.uid, period);
+  const rows = await dbQuery(
+    `SELECT p.id, p.period, p.amount, p.received_amount, p.status, p.due_date, p.paid_at,
+            p.reconciliation_note, p.reconciled_at, t.name AS tenant_name,
+            r.name AS room_name, k.name AS kost_name
+       FROM payments p JOIN tenants t ON t.id=p.tenant_id AND t.owner_id=p.owner_id
+       LEFT JOIN rooms r ON r.id=t.room_id AND r.owner_id=p.owner_id
+       LEFT JOIN kosts k ON k.id=r.kost_id AND k.owner_id=p.owner_id
+      WHERE p.owner_id=? AND p.period=? ORDER BY p.due_date, t.name`, [session.uid, period]);
+  const totals = rows.reduce((a, p) => ({
+    expected: a.expected + Number(p.amount || 0),
+    received: a.received + Number(p.received_amount || 0),
+    matched: a.matched + (Number(p.received_amount || 0) === Number(p.amount || 0) && Number(p.amount) > 0 ? 1 : 0),
+    short: a.short + (Number(p.received_amount || 0) > 0 && Number(p.received_amount) < Number(p.amount) ? 1 : 0),
+    over: a.over + (Number(p.received_amount || 0) > Number(p.amount || 0) ? 1 : 0),
+  }), { expected: 0, received: 0, matched: 0, short: 0, over: 0 });
+  const items = rows.map((p) => {
+    const st = reconciliationState(p), diff = Number(p.received_amount || 0) - Number(p.amount || 0);
+    return `<tr><td><strong>${esc(p.tenant_name)}</strong><br><span class="muted">${esc(p.kost_name || "Tanpa kost")} • ${esc(p.room_name || "Tanpa kamar")} • tempo ${dateLabel(p.due_date)}</span></td>
+      <td>${rp(p.amount)}</td><td>${rp(p.received_amount)}</td>
+      <td>${diff === 0 ? "Rp0" : (diff > 0 ? "+" : "-") + rp(Math.abs(diff))}</td>
+      <td><span class="badge ${st.cls}">${st.label}</span>${p.reconciliation_note ? `<br><span class="muted">${esc(p.reconciliation_note)}</span>` : ""}</td>
+      <td><form method="post" action="/reconciliation" class="recon-form">
+        <input type="hidden" name="payment_id" value="${p.id}"><input type="hidden" name="period" value="${esc(period)}">
+        <label class="sr-only" for="received-${p.id}">Nominal diterima ${esc(p.tenant_name)}</label>
+        <input id="received-${p.id}" name="received_amount" type="number" min="0" step="1000" value="${Number(p.received_amount || 0)}" required>
+        <label class="sr-only" for="note-${p.id}">Catatan rekonsiliasi ${esc(p.tenant_name)}</label>
+        <input id="note-${p.id}" name="note" maxlength="160" value="${esc(p.reconciliation_note || "")}" placeholder="Catatan, mis. transfer BCA">
+        <button class="btn secondary small" type="submit">Simpan</button></form></td></tr>`;
+  }).join("");
+  return layout("Rekonsiliasi Pembayaran", session, `
+    <h2>Rekonsiliasi Pembayaran</h2>
+    <p class="muted">Catat nominal yang benar-benar masuk. Kurang bayar tetap belum lunas. Pas atau lebih bayar menjadi lunas dan kwitansi WhatsApp tetap hanya terkirim satu kali.</p>
+    ${message ? `<div class="okbox">${esc(message)}</div>` : ""}
+    <form method="get" action="/reconciliation" class="filterbar">
+      <input name="period" type="month" value="${esc(period)}" aria-label="Periode rekonsiliasi">
+      <button class="btn secondary" type="submit">Lihat Periode</button>
+      <a class="btn secondary" href="/revenue.csv?period=${esc(period)}">Unduh CSV ${esc(periodLabel(period))}</a>
+    </form>
+    <div class="cards">
+      <div class="card"><div class="num">${rp(totals.expected)}</div><div class="lbl">Seharusnya Masuk</div></div>
+      <div class="card good"><div class="num">${rp(totals.received)}</div><div class="lbl">Benar-Benar Diterima</div></div>
+      <div class="card ${totals.received < totals.expected ? "warn" : "good"}"><div class="num">${rp(Math.abs(totals.expected - totals.received))}</div><div class="lbl">${totals.received < totals.expected ? "Masih Kurang" : "Selisih Lebih"}</div></div>
+      <div class="card"><div class="num">${totals.matched}/${rows.length}</div><div class="lbl">Cocok</div></div>
+      <div class="card ${totals.short ? "warn" : ""}"><div class="num">${totals.short}</div><div class="lbl">Kurang Bayar</div></div>
+      <div class="card"><div class="num">${totals.over}</div><div class="lbl">Lebih Bayar</div></div>
+    </div>
+    ${items ? `<div class="gridwrap"><table class="grid"><thead><tr><th>Penyewa</th><th>Tagihan</th><th>Diterima</th><th>Selisih</th><th>Status</th><th>Catat Penerimaan</th></tr></thead><tbody>${items}</tbody></table></div>` : emptyState("Belum ada tagihan pada periode ini.")}`);
+}
+
+async function handleReconciliation(req, res, session) {
+  const form = await readBody(req);
+  const paymentId = parseInt(form.get("payment_id"), 10);
+  const received = parseInt(form.get("received_amount"), 10);
+  const note = (form.get("note") || "").trim().slice(0, 160);
+  let period = form.get("period") || currentPeriod();
+  if (!validPeriod(period)) period = currentPeriod();
+  if (!Number.isInteger(paymentId) || !Number.isInteger(received) || received < 0) {
+    return sendHtml(res, 400, await reconciliationPage(session, period, "Nominal tidak valid. Tidak ada perubahan."));
+  }
+  const rows = await dbQuery("SELECT id, amount, status FROM payments WHERE id=? AND owner_id=?", [paymentId, session.uid]);
+  if (!rows.length) return sendHtml(res, 404, await reconciliationPage(session, period, "Tagihan tidak ditemukan untuk akun ini."));
+  const wasPaid = rows[0].status === "paid", nowPaid = received >= Number(rows[0].amount || 0) && Number(rows[0].amount) > 0;
+  await dbExecute(
+    `UPDATE payments SET received_amount=?, reconciliation_note=?, reconciled_at=datetime('now'),
+       status=?, paid_at=CASE WHEN ? THEN COALESCE(paid_at, datetime('now')) ELSE NULL END
+     WHERE id=? AND owner_id=?`,
+    [received, note, nowPaid ? "paid" : "unpaid", nowPaid ? 1 : 0, paymentId, session.uid]);
+  if (nowPaid && !wasPaid) await sendReceiptForPayment(paymentId);
+  return sendHtml(res, 200, await reconciliationPage(session, period,
+    "Rekonsiliasi tersimpan: diterima " + rp(received) + " dari tagihan " + rp(rows[0].amount) + "."));
+}
+
+async function timelinePage(session) {
+  await ensurePaymentsForPeriod(session.uid, currentPeriod());
+  const rows = await dbQuery(
+    `SELECT period, COUNT(*) AS bills, COALESCE(SUM(amount),0) AS expected,
+            COALESCE(SUM(received_amount),0) AS received,
+            SUM(CASE WHEN status='paid' THEN 1 ELSE 0 END) AS paid_count,
+            SUM(CASE WHEN status='unpaid' AND due_date<? THEN 1 ELSE 0 END) AS overdue_count
+       FROM payments WHERE owner_id=? GROUP BY period ORDER BY period DESC LIMIT 12`,
+    [todayISO(), session.uid]);
+  const max = Math.max(1, ...rows.map((r) => Number(r.expected || 0)));
+  const items = rows.map((r) => {
+    const pct = Math.min(100, Math.round(Number(r.received || 0) / max * 100));
+    const collectPct = Number(r.expected) ? Math.round(Number(r.received || 0) / Number(r.expected) * 100) : 0;
+    return `<div class="item"><div class="row"><div><strong>${esc(periodLabel(r.period))}</strong><br>
+      <span class="muted">${r.paid_count}/${r.bills} lunas • ${r.overdue_count} telat • terkumpul ${collectPct}%</span></div>
+      <div style="text-align:right"><strong>${rp(r.received)}</strong><br><span class="muted">dari ${rp(r.expected)}</span></div></div>
+      <div class="timeline-track" aria-label="Terkumpul ${collectPct} persen"><span style="width:${pct}%"></span></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+        <a class="btn secondary small" href="/reconciliation?period=${esc(r.period)}">Rekonsiliasi</a>
+        <a class="btn secondary small" href="/revenue.csv?period=${esc(r.period)}">CSV Periode Ini</a>
+      </div></div>`;
+  }).join("");
+  return layout("Timeline Penagihan", session, `
+    <h2>Timeline Penagihan Sewa</h2>
+    <p class="muted">Dua belas periode terakhir dari tagihan dan nominal diterima yang tercatat, bukan perkiraan.</p>
+    <div class="filterbar"><a class="btn" href="/revenue.csv">Unduh Semua Pendapatan CSV</a>
+    <a class="btn secondary" href="/reconciliation">Rekonsiliasi Bulan Ini</a></div>
+    ${items || emptyState("Belum ada tagihan tercatat.")}`);
+}
+
+async function revenueCsv(req, res, session, url) {
+  const period = url.searchParams.get("period") || "";
+  const args = [session.uid];
+  let where = "p.owner_id=?";
+  if (validPeriod(period)) { where += " AND p.period=?"; args.push(period); }
+  const rows = await dbQuery(
+    `SELECT p.period, p.due_date, p.paid_at, p.amount, p.received_amount, p.status,
+            p.reconciliation_note, t.name AS tenant_name, t.whatsapp AS tenant_wa,
+            r.name AS room_name, k.name AS kost_name
+       FROM payments p JOIN tenants t ON t.id=p.tenant_id AND t.owner_id=p.owner_id
+       LEFT JOIN rooms r ON r.id=t.room_id AND r.owner_id=p.owner_id
+       LEFT JOIN kosts k ON k.id=r.kost_id AND k.owner_id=p.owner_id
+      WHERE ${where} ORDER BY p.period, p.due_date, t.name`, args);
+  const lines = [["periode", "jatuh_tempo", "tanggal_bayar", "penyewa", "whatsapp_penyewa", "kost", "kamar", "tagihan", "diterima", "selisih", "status", "catatan_rekonsiliasi"].join(",")];
+  for (const r of rows) lines.push([
+    r.period, r.due_date || "", r.paid_at || "", r.tenant_name, r.tenant_wa,
+    r.kost_name || "", r.room_name || "", Number(r.amount || 0), Number(r.received_amount || 0),
+    Number(r.received_amount || 0) - Number(r.amount || 0), r.status, r.reconciliation_note || "",
+  ].map(csvCell).join(","));
+  const filename = "pendapatan-kost" + (validPeriod(period) ? "-" + period : "") + ".csv";
+  res.writeHead(200, {
+    "Content-Type": "text/csv; charset=utf-8",
+    "Content-Disposition": 'attachment; filename="' + filename + '"',
+    "Cache-Control": "no-store",
+  });
+  return res.end("\ufeff" + lines.join("\r\n") + "\r\n");
+}
+
+const MAINTENANCE_PRIORITIES = ["low", "normal", "high", "urgent"];
+const MAINTENANCE_STATUSES = ["open", "in_progress", "done", "cancelled"];
+function maintenanceLabel(v) {
+  return ({ low: "Rendah", normal: "Normal", high: "Tinggi", urgent: "Mendesak",
+    open: "Terbuka", in_progress: "Dikerjakan", done: "Selesai", cancelled: "Dibatalkan" })[v] || v;
+}
+async function maintenancePage(session, filter = {}, message) {
+  const status = MAINTENANCE_STATUSES.includes(filter.status) ? filter.status : "active";
+  const rooms = await dbQuery(
+    `SELECT r.id, r.name, k.name AS kost_name FROM rooms r
+       LEFT JOIN kosts k ON k.id=r.kost_id AND k.owner_id=r.owner_id
+      WHERE r.owner_id=? ORDER BY k.name, r.name`, [session.uid]);
+  const rows = await dbQuery(
+    `SELECT m.*, r.name AS room_name, k.name AS kost_name, t.name AS tenant_name
+       FROM maintenance_requests m
+       LEFT JOIN rooms r ON r.id=m.room_id AND r.owner_id=m.owner_id
+       LEFT JOIN kosts k ON k.id=m.kost_id AND k.owner_id=m.owner_id
+       LEFT JOIN tenants t ON t.id=m.tenant_id AND t.owner_id=m.owner_id
+      WHERE m.owner_id=? ORDER BY CASE m.status WHEN 'open' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END,
+        CASE m.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
+        m.created_at DESC`, [session.uid]);
+  const shown = rows.filter((r) => status === "all" ||
+    (status === "active" ? ["open", "in_progress"].includes(r.status) : r.status === status));
+  const counts = rows.reduce((a, r) => { a[r.status] = (a[r.status] || 0) + 1; return a; }, {});
+  const items = shown.map((r) => `<div class="item"><div class="row"><div>
+      <strong>${esc(r.title)}</strong><br>
+      <span class="muted">${esc(r.kost_name || "Tanpa kost")} • ${esc(r.room_name || "Area umum")}${r.tenant_name ? " • " + esc(r.tenant_name) : ""} • dibuat ${esc(String(r.created_at || "").slice(0, 10))}</span>
+      ${r.description ? `<div class="logmsg">${esc(r.description)}</div>` : ""}
+      ${r.resolution_note ? `<div class="logmsg">Penyelesaian: ${esc(r.resolution_note)}</div>` : ""}
+    </div><div style="display:flex;gap:6px;flex-wrap:wrap">
+      <span class="badge ${r.priority === "urgent" || r.priority === "high" ? "overdue" : "pending"}">${maintenanceLabel(r.priority)}</span>
+      <span class="badge ${r.status === "done" ? "paid" : r.status === "cancelled" ? "empty" : "duesoon"}">${maintenanceLabel(r.status)}</span>
+    </div></div>
+    <form method="post" action="/maintenance/update" class="filterbar" style="margin-bottom:0">
+      <input type="hidden" name="maintenance_id" value="${r.id}">
+      <select name="status" aria-label="Status perawatan ${esc(r.title)}">
+        ${MAINTENANCE_STATUSES.map((s) => `<option value="${s}"${s === r.status ? " selected" : ""}>${maintenanceLabel(s)}</option>`).join("")}
+      </select>
+      <input name="resolution_note" maxlength="240" value="${esc(r.resolution_note || "")}" placeholder="Catatan penyelesaian">
+      <button class="btn secondary" type="submit">Perbarui</button>
+    </form></div>`).join("");
+  const roomOptions = rooms.map((r) => `<option value="${r.id}">${esc(r.kost_name || "Tanpa kost")} - ${esc(r.name)}</option>`).join("");
+  return layout("Antrean Perawatan", session, `
+    <h2>Antrean Perawatan</h2>
+    ${message ? `<div class="okbox">${esc(message)}</div>` : ""}
+    <div class="cards">
+      <div class="card warn"><div class="num">${counts.open || 0}</div><div class="lbl">Terbuka</div></div>
+      <div class="card"><div class="num">${counts.in_progress || 0}</div><div class="lbl">Dikerjakan</div></div>
+      <div class="card good"><div class="num">${counts.done || 0}</div><div class="lbl">Selesai</div></div>
+      <div class="card"><div class="num">${counts.cancelled || 0}</div><div class="lbl">Dibatalkan</div></div>
+    </div>
+    <form method="get" action="/maintenance" class="filterbar">
+      <select name="status" aria-label="Filter status perawatan">
+        <option value="active"${status === "active" ? " selected" : ""}>Aktif saja</option>
+        ${MAINTENANCE_STATUSES.map((s) => `<option value="${s}"${s === status ? " selected" : ""}>${maintenanceLabel(s)}</option>`).join("")}
+        <option value="all"${status === "all" ? " selected" : ""}>Semua</option>
+      </select><button class="btn secondary" type="submit">Filter</button>
+    </form>
+    ${items || emptyState("Tidak ada permintaan perawatan pada filter ini.")}
+    <h2>Catat Kerusakan atau Pekerjaan</h2>
+    <div class="formbox"><form method="post" action="/maintenance">
+      <label for="maint-room">Kamar</label>
+      <select id="maint-room" name="room_id"><option value="">Area umum / tanpa kamar</option>${roomOptions}</select>
+      <label for="maint-title">Judul</label>
+      <input id="maint-title" name="title" maxlength="120" required placeholder="cth: Keran kamar mandi bocor">
+      <label for="maint-desc">Detail</label>
+      <textarea id="maint-desc" name="description" rows="3" maxlength="600" placeholder="Lokasi, dampak, dan akses yang dibutuhkan"></textarea>
+      <label for="maint-priority">Prioritas</label>
+      <select id="maint-priority" name="priority">
+        ${MAINTENANCE_PRIORITIES.map((p) => `<option value="${p}"${p === "normal" ? " selected" : ""}>${maintenanceLabel(p)}</option>`).join("")}
+      </select>
+      <p><button class="btn" type="submit">Masukkan Antrean</button></p>
+    </form></div>`);
+}
+async function handleCreateMaintenance(req, res, session) {
+  const form = await readBody(req);
+  const title = (form.get("title") || "").trim().slice(0, 120);
+  const description = (form.get("description") || "").trim().slice(0, 600);
+  const priority = MAINTENANCE_PRIORITIES.includes(form.get("priority")) ? form.get("priority") : "normal";
+  const roomRaw = form.get("room_id");
+  let roomId = roomRaw ? parseInt(roomRaw, 10) : null, kostId = null, tenantId = null;
+  if (roomId) {
+    const room = await dbQuery("SELECT id, kost_id FROM rooms WHERE id=? AND owner_id=?", [roomId, session.uid]);
+    if (!room.length) return sendHtml(res, 404, await maintenancePage(session, {}, "Kamar tidak ditemukan untuk akun ini."));
+    kostId = room[0].kost_id;
+    const tenant = await dbQuery("SELECT id FROM tenants WHERE room_id=? AND owner_id=? AND active=1 ORDER BY id LIMIT 1", [roomId, session.uid]);
+    tenantId = tenant.length ? tenant[0].id : null;
+  }
+  if (!title) return sendHtml(res, 400, await maintenancePage(session, {}, "Judul wajib diisi."));
+  await dbExecute(
+    `INSERT INTO maintenance_requests(owner_id, kost_id, room_id, tenant_id, title, description, priority)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [session.uid, kostId, roomId, tenantId, title, description, priority]);
+  return sendHtml(res, 200, await maintenancePage(session, {}, "Permintaan perawatan masuk antrean."));
+}
+async function handleUpdateMaintenance(req, res, session) {
+  const form = await readBody(req);
+  const id = parseInt(form.get("maintenance_id"), 10);
+  const status = form.get("status");
+  const note = (form.get("resolution_note") || "").trim().slice(0, 240);
+  if (!Number.isInteger(id) || !MAINTENANCE_STATUSES.includes(status)) {
+    return sendHtml(res, 400, await maintenancePage(session, {}, "Perubahan tidak valid."));
+  }
+  const out = await dbExecute(
+    `UPDATE maintenance_requests SET status=?, resolution_note=?,
+       resolved_at=CASE WHEN ? IN ('done','cancelled') THEN datetime('now') ELSE NULL END,
+       updated_at=datetime('now') WHERE id=? AND owner_id=?`,
+    [status, note, status, id, session.uid]);
+  return sendHtml(res, out.affected ? 200 : 404,
+    await maintenancePage(session, {}, out.affected ? "Status perawatan diperbarui." : "Permintaan tidak ditemukan untuk akun ini."));
+}
+
+const BULK_MAX_PER_BATCH = 20;
+const BULK_SPACING_SECONDS = 30;
+function bulkMessage(template, row) {
+  const values = {
+    nama: row.tenant_name, kost: row.kost_name || "Kost", kamar: row.room_name || "-",
+    periode: periodLabel(row.period), jumlah: rp(row.amount), tempo: dateLabel(row.due_date),
+  };
+  return String(template || "").replace(/\{(nama|kost|kamar|periode|jumlah|tempo)\}/g,
+    (_, k) => values[k]).slice(0, 900);
+}
+async function bulkEligible(ownerId) {
+  await ensurePaymentsForPeriod(ownerId, currentPeriod());
+  return dbQuery(
+    `SELECT p.id AS payment_id, p.period, p.amount, p.due_date, t.id AS tenant_id,
+            t.name AS tenant_name, t.whatsapp AS tenant_wa, r.name AS room_name,
+            k.name AS kost_name, o.payment_info
+       FROM payments p JOIN owners o ON o.id=p.owner_id
+       JOIN tenants t ON t.id=p.tenant_id AND t.owner_id=p.owner_id AND t.active=1
+       LEFT JOIN rooms r ON r.id=t.room_id AND r.owner_id=p.owner_id
+       LEFT JOIN kosts k ON k.id=r.kost_id AND k.owner_id=p.owner_id
+      WHERE p.owner_id=? AND p.status='unpaid' AND o.active=1
+      ORDER BY p.due_date, t.name LIMIT 100`, [ownerId]);
+}
+async function bulkPage(session, message) {
+  const eligible = await bulkEligible(session.uid);
+  const queue = await dbQuery(
+    `SELECT q.*, t.name AS tenant_name FROM bulk_notification_queue q
+       JOIN tenants t ON t.id=q.tenant_id AND t.owner_id=q.owner_id
+      WHERE q.owner_id=? ORDER BY q.id DESC LIMIT 30`, [session.uid]);
+  const provider = activeWaProvider();
+  const checks = eligible.map((r) => `<label class="bulk-choice">
+      <input type="checkbox" name="payment_id" value="${r.payment_id}">
+      <span><strong>${esc(r.tenant_name)}</strong><br><span class="muted">${esc(r.kost_name || "Tanpa kost")} • ${esc(r.room_name || "Tanpa kamar")} • ${esc(periodLabel(r.period))} • ${rp(r.amount)} • tempo ${dateLabel(r.due_date)}</span></span>
+    </label>`).join("");
+  const queueItems = queue.map((q) => `<tr><td>${esc(q.tenant_name)}</td><td><span class="badge ${q.status === "sent" ? "paid" : q.status === "failed" ? "overdue" : "pending"}">${esc(q.status)}</span></td>
+    <td>${esc(String(q.scheduled_at || "").replace("T", " ").slice(0, 19))}</td><td>${esc(q.provider || "-")}</td>
+    <td>${esc(q.error || "-")}</td></tr>`).join("");
+  return layout("Notifikasi WhatsApp Massal", session, `
+    <h2>Notifikasi WhatsApp Massal</h2>
+    <p class="muted">Hanya penyewa aktif dengan tagihan belum lunas. Maksimal ${BULK_MAX_PER_BATCH} per batch, antrean berjarak ${BULK_SPACING_SECONDS} detik, dan tagihan yang sama tidak diantrekan ulang dalam 24 jam. Tidak ada yang terkirim sebelum Anda memilih penerima dan menyetujui antrean.</p>
+    ${message ? `<div class="okbox">${esc(message)}</div>` : ""}
+    <div class="${provider ? "okbox" : "error"}">Gateway: <b>${provider ? "aktif via " + esc(provider) : "dry-run, pesan hanya dicatat dan tidak terkirim"}</b>.</div>
+    <div class="formbox"><form method="post" action="/bulk-notifications">
+      <label>Pilih penerima (${eligible.length} tagihan belum lunas)</label>
+      <div class="bulk-list">${checks || emptyState("Tidak ada tagihan belum lunas untuk diingatkan.")}</div>
+      <label for="bulk-template">Template pesan</label>
+      <textarea id="bulk-template" name="template" rows="6" maxlength="900" required>Halo {nama}, ini pengingat pembayaran {kost} kamar {kamar} periode {periode} sebesar {jumlah}. Jatuh tempo {tempo}. Terima kasih.</textarea>
+      <p class="muted">Placeholder: {nama}, {kost}, {kamar}, {periode}, {jumlah}, {tempo}.</p>
+      <label class="bulk-choice"><input type="checkbox" name="confirm" value="1" required>
+        <span>Saya sudah memeriksa penerima dan isi pesan. Masukkan ke antrean pengiriman.</span></label>
+      <p><button class="btn" type="submit" ${eligible.length ? "" : "disabled"}>Setujui dan Antrekan</button></p>
+    </form></div>
+    <h2>Antrean dan Riwayat Terakhir</h2>
+    ${queueItems ? `<div class="gridwrap"><table class="grid"><thead><tr><th>Penyewa</th><th>Status</th><th>Jadwal</th><th>Gateway</th><th>Catatan</th></tr></thead><tbody>${queueItems}</tbody></table></div>` : emptyState("Belum ada antrean notifikasi massal.")}`);
+}
+async function handleBulkQueue(req, res, session) {
+  const form = await readBody(req);
+  if (form.get("confirm") !== "1") {
+    return sendHtml(res, 400, await bulkPage(session, "Persetujuan wajib dicentang. Tidak ada pesan diantrekan."));
+  }
+  const ids = [...new Set(form.getAll("payment_id").map((v) => parseInt(v, 10)).filter(Number.isInteger))];
+  if (!ids.length || ids.length > BULK_MAX_PER_BATCH) {
+    return sendHtml(res, 400, await bulkPage(session,
+      "Pilih 1 sampai " + BULK_MAX_PER_BATCH + " penerima. Tidak ada pesan diantrekan."));
+  }
+  const template = (form.get("template") || "").trim().slice(0, 900);
+  if (template.length < 20) return sendHtml(res, 400, await bulkPage(session, "Template terlalu pendek."));
+  const eligible = await bulkEligible(session.uid);
+  const byId = new Map(eligible.map((r) => [Number(r.payment_id), r]));
+  let queued = 0, skipped = 0;
+  for (const id of ids) {
+    const row = byId.get(id);
+    if (!row || !isValidWaNumber(row.tenant_wa)) { skipped++; continue; }
+    const recent = await dbQuery(
+      `SELECT id FROM bulk_notification_queue WHERE owner_id=? AND payment_id=?
+        AND status IN ('queued','sending','sent','dry_run')
+        AND created_at >= datetime('now','-24 hours') LIMIT 1`, [session.uid, id]);
+    if (recent.length) { skipped++; continue; }
+    const scheduled = new Date(Date.now() + queued * BULK_SPACING_SECONDS * 1000).toISOString();
+    await dbExecute(
+      `INSERT INTO bulk_notification_queue
+         (owner_id, payment_id, tenant_id, target, message, status, scheduled_at)
+       VALUES (?, ?, ?, ?, ?, 'queued', ?)`,
+      [session.uid, id, row.tenant_id, normalizeWa(row.tenant_wa), bulkMessage(template, row), scheduled]);
+    queued++;
+  }
+  processBulkNotificationQueue().catch((err) => console.error("[bulk] process failed:", err.message));
+  return sendHtml(res, 200, await bulkPage(session,
+    queued + " pesan masuk antrean. " + skipped + " dilewati karena tidak memenuhi syarat atau sudah diantrekan dalam 24 jam."));
+}
+let bulkProcessing = false;
+async function processBulkNotificationQueue(limit = 5) {
+  if (bulkProcessing) return { processed: 0, busy: true };
+  bulkProcessing = true;
+  let processed = 0;
+  try {
+    const rows = await dbQuery(
+      `SELECT q.* FROM bulk_notification_queue q
+         JOIN owners o ON o.id=q.owner_id AND o.active=1
+         JOIN payments p ON p.id=q.payment_id AND p.owner_id=q.owner_id AND p.status='unpaid'
+         JOIN tenants t ON t.id=q.tenant_id AND t.owner_id=q.owner_id AND t.active=1
+        WHERE q.status='queued' AND q.scheduled_at<=? ORDER BY q.scheduled_at, q.id LIMIT ?`,
+      [new Date().toISOString(), limit]);
+    for (const q of rows) {
+      const claim = await dbExecute(
+        "UPDATE bulk_notification_queue SET status='sending', attempts=attempts+1 WHERE id=? AND status='queued'", [q.id]);
+      if (!claim.affected) continue;
+      const provider = activeWaProvider();
+      let status = "dry_run", error = "";
+      if (!isValidWaNumber(q.target)) { status = "skipped"; error = "Nomor WhatsApp tidak valid"; }
+      else if (provider) {
+        try { await sendWhatsApp(provider, q.target, q.message); status = "sent"; }
+        catch (err) { status = "failed"; error = String(err.message || err).slice(0, 240); }
+      }
+      await dbExecute(
+        `UPDATE bulk_notification_queue SET status=?, provider=?, error=?,
+           sent_at=CASE WHEN ? IN ('sent','dry_run') THEN datetime('now') ELSE sent_at END
+         WHERE id=?`, [status, provider || "dry_run", error, status, q.id]);
+      processed++;
+    }
+    return { processed };
+  } finally { bulkProcessing = false; }
+}
+
 async function adminPage(session, message, filter = {}) {
   const owners = await dbQuery(
     `SELECT o.id, o.name, o.whatsapp, o.created_at, o.reminder_offset_days, o.active,
@@ -2403,12 +2947,13 @@ async function handleMarkPaid(req, res, session) {
   if (rows.length) {
     const dueDate = period + "-" + pad2(rows[0].due_day || 1);
     await dbExecute(
-      `INSERT INTO payments (owner_id, tenant_id, period, amount, status, paid_at, due_date)
-       VALUES (?, ?, ?, ?, 'paid', datetime('now'), ?)
+      `INSERT INTO payments (owner_id, tenant_id, period, amount, received_amount, status, paid_at, due_date)
+       VALUES (?, ?, ?, ?, ?, 'paid', datetime('now'), ?)
        ON CONFLICT(tenant_id, period)
        DO UPDATE SET status = 'paid', paid_at = datetime('now'),
-                     amount = excluded.amount, due_date = excluded.due_date`,
-      [session.uid, tenantId, period, rows[0].price || 0, dueDate]);
+                     amount = excluded.amount, received_amount = excluded.received_amount,
+                     due_date = excluded.due_date`,
+      [session.uid, tenantId, period, rows[0].price || 0, rows[0].price || 0, dueDate]);
     // v3: send the tenant their WhatsApp receipt (exactly once per
     // payment — sendReceiptForPayment dedupes and never throws).
     const pay = await dbQuery(
@@ -2773,6 +3318,237 @@ async function handleSetRequestWhatsapp(req, res) {
 
 // Protected on-demand trigger for an external scheduler (e.g. cron-job.org).
 // Only exists when CRON_SECRET is set; constant-shape behavior otherwise.
+// Public listing, booking, digital contract, manual payment proof.
+// Original implementation. Public exposure is opt-in per kost and room.
+const publicHits = new Map();
+function publicRateLimited(req, bucket, limit=8) {
+  const key=bucket+":"+clientIp(req), now=Date.now();
+  const arr=(publicHits.get(key)||[]).filter(t=>now-t<3600000);
+  if(arr.length>=limit){publicHits.set(key,arr);return true;}
+  arr.push(now); if(publicHits.size<10000||publicHits.has(key))publicHits.set(key,arr); return false;
+}
+function sameOriginOk(req){
+  const origin=req.headers.origin; if(!origin)return true;
+  try{return new URL(origin).host===req.headers.host;}catch{return false;}
+}
+function tokenHash(token){return crypto.createHash("sha256").update(String(token)).digest("hex");}
+function validDate(v){return /^\d{4}-\d{2}-\d{2}$/.test(v)&&!Number.isNaN(Date.parse(v+"T00:00:00Z"));}
+function safePhotoUrl(v){try{const u=new URL(v);return ["http:","https:"].includes(u.protocol)?u.toString():"";}catch{return "";}}
+function readRawBody(req,max=3*1024*1024){return new Promise((resolve,reject)=>{const chunks=[];let n=0;req.on("data",c=>{n+=c.length;if(n>max){reject(Object.assign(new Error("too large"),{code:"TOO_LARGE"}));req.destroy();}else chunks.push(c);});req.on("end",()=>resolve(Buffer.concat(chunks)));req.on("error",reject);});}
+async function readMultipart(req){
+  const type=req.headers["content-type"]||""; const m=type.match(/boundary=(?:"([^"]+)"|([^;]+))/);
+  if(!m)throw new Error("multipart required");
+  const boundary=Buffer.from("--"+(m[1]||m[2]).trim()); const raw=await readRawBody(req);
+  const fields=new Map(), files=new Map(); let pos=raw.indexOf(boundary);
+  while(pos>=0){
+    let start=pos+boundary.length; if(raw[start]===45&&raw[start+1]===45)break;
+    if(raw[start]===13&&raw[start+1]===10)start+=2;
+    const headEnd=raw.indexOf(Buffer.from("\r\n\r\n"),start); if(headEnd<0)break;
+    const head=raw.slice(start,headEnd).toString("utf8");
+    const next=raw.indexOf(boundary,headEnd+4); if(next<0)break;
+    let end=next; if(raw[end-2]===13&&raw[end-1]===10)end-=2;
+    const data=raw.slice(headEnd+4,end);
+    const name=(head.match(/name="([^"]+)"/)||[])[1]; const filename=(head.match(/filename="([^"]*)"/)||[])[1];
+    const mime=(head.match(/Content-Type:\s*([^\r\n]+)/i)||[])[1]||"";
+    if(name&&filename!==undefined&&filename!=="")files.set(name,{filename:filename.slice(0,120),mime:mime.trim(),data});
+    else if(name)fields.set(name,data.toString("utf8"));
+    pos=next;
+  }
+  return {get:k=>fields.get(k)||"",file:k=>files.get(k)};
+}
+function detectUpload(file,allowPdf=false){
+  if(!file||!file.data.length||file.data.length>2*1024*1024)return null;
+  const b=file.data;
+  if(b[0]===0xff&&b[1]===0xd8&&b[2]===0xff)return "image/jpeg";
+  if(b.slice(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))return "image/png";
+  if(b.slice(0,4).toString()==="RIFF"&&b.slice(8,12).toString()==="WEBP")return "image/webp";
+  if(allowPdf&&b.slice(0,4).toString()==="%PDF")return "application/pdf";
+  return null;
+}
+function publicShell(title,content){
+  return layout(title,null,`<div style="max-width:980px;margin:auto"><p><a href="/kamar">Kamar tersedia</a> · <a href="/">Kost Tracker</a></p>${content}</div>`);
+}
+async function publicRooms(){
+  await dbExecute("UPDATE bookings SET status='expired',updated_at=datetime('now') WHERE status='pending_payment' AND expires_at<datetime('now')");
+  return dbQuery(`SELECT r.id,r.name,r.price,r.room_type,r.description,r.facilities,r.photo_url,
+    (r.photo_data<>'') AS has_photo,r.deposit_amount,r.electricity_fee,k.name AS kost_name,k.city,k.address,k.public_description,
+    EXISTS(SELECT 1 FROM tenants t WHERE t.room_id=r.id AND t.owner_id=r.owner_id AND t.active=1) AS occupied,
+    EXISTS(SELECT 1 FROM bookings b WHERE b.room_id=r.id AND b.owner_id=r.owner_id AND b.status IN ('pending_payment','dp_verified','contract_accepted','confirmed') AND (b.status<>'pending_payment' OR b.expires_at>=datetime('now'))) AS held
+    FROM rooms r JOIN kosts k ON k.id=r.kost_id JOIN owners o ON o.id=r.owner_id
+    WHERE r.public_enabled=1 AND k.public_enabled=1 AND o.active=1 ORDER BY k.city,k.name,r.price,r.name`);
+}
+function roomPhotoHtml(r){const src=r.has_photo?"/listing/photo/"+r.id:safePhotoUrl(r.photo_url);return src?`<img src="${esc(src)}" alt="Foto ${esc(r.name)}" loading="lazy" style="width:100%;height:210px;object-fit:cover;border-radius:14px">`:`<div style="height:150px;border-radius:14px;background:#e8f3ec;display:grid;place-items:center;color:#0a6837;font-weight:700">Foto menyusul</div>`;}
+async function publicRoomsPage(url){
+  const q=(url.searchParams.get("q")||"").trim().toLowerCase().slice(0,80);
+  let rooms=await publicRooms();
+  if(q)rooms=rooms.filter(r=>[r.kost_name,r.city,r.name,r.room_type,r.facilities].join(" ").toLowerCase().includes(q));
+  const cards=rooms.map(r=>{const available=!r.occupied&&!r.held;return `<article class="item">${roomPhotoHtml(r)}<h3>${esc(r.kost_name)} · ${esc(r.name)}</h3><p class="muted">${esc([r.city,r.room_type].filter(Boolean).join(" · "))}</p><p><strong>${rp(r.price)}</strong> / bulan${r.electricity_fee?` + listrik ${rp(r.electricity_fee)}`:""}</p><p>${esc(r.facilities||r.description||"")}</p><span class="badge ${available?"paid":"pending"}">${available?"Tersedia":r.occupied?"Terisi":"Sedang dibooking"}</span> <a class="btn secondary small" href="/kamar/${r.id}">Lihat dan booking</a></article>`;}).join("");
+  return publicShell("Kamar Kos Tersedia",`<h2>Kamar kos tersedia</h2><p class="muted">Harga dan ketersediaan ditampilkan langsung dari data pemilik. Nama penyewa tidak ditampilkan.</p><form method="get" class="filterbar"><input name="q" value="${esc(q)}" placeholder="Cari kota, tipe, fasilitas"><button class="btn" type="submit">Cari</button></form>${cards?`<div class="roomgrid" style="grid-template-columns:repeat(auto-fill,minmax(260px,1fr))">${cards}</div>`:emptyState("Belum ada kamar yang dipublikasikan pemilik.")}`);
+}
+async function publicRoomPage(id){
+  const rooms=await publicRooms(); const r=rooms.find(x=>Number(x.id)===id); if(!r)return null;
+  const available=!r.occupied&&!r.held; const dp=r.deposit_amount||Math.ceil(r.price*0.3/1000)*1000;
+  return publicShell(r.kost_name+" "+r.name,`<article class="item">${roomPhotoHtml(r)}<h2>${esc(r.kost_name)} · ${esc(r.name)}</h2><p class="muted">${esc([r.address,r.city,r.room_type].filter(Boolean).join(" · "))}</p><p>${esc(r.public_description||"")}</p><p>${esc(r.description||"")}</p><p><strong>Fasilitas:</strong> ${esc(r.facilities||"Tanyakan ke pemilik")}</p><p><strong>${rp(r.price)}</strong> / bulan${r.electricity_fee?` + listrik ${rp(r.electricity_fee)}`:""}<br>DP booking: <strong>${rp(dp)}</strong></p><span class="badge ${available?"paid":"pending"}">${available?"Tersedia":r.occupied?"Terisi":"Sedang dibooking"}</span>
+  ${available?`<h3>Booking kamar</h3><form method="post" action="/booking"><input type="hidden" name="room_id" value="${r.id}"><input name="website" tabindex="-1" autocomplete="off" style="position:absolute;left:-9999px" aria-hidden="true"><label>Nama lengkap</label><input name="name" required maxlength="80"><label>WhatsApp aktif</label><input name="whatsapp" required inputmode="tel" placeholder="08xxxxxxxxxx"><label>Tanggal masuk</label><input name="move_in_date" type="date" required min="${todayISO()}"><label>Durasi awal (bulan)</label><input name="duration_months" type="number" min="1" max="24" value="1" required><label><input type="checkbox" name="consent" value="1" required> Saya setuju data ini dipakai pemilik untuk memproses booking.</label><p><button class="btn" type="submit">Booking dan lihat instruksi DP</button></p><p class="muted">Booking menahan kamar 24 jam sambil menunggu bukti DP diverifikasi pemilik.</p></form>`:`<p>Kamar belum bisa dibooking saat ini.</p>`}</article>`);
+}
+async function handleCreateBooking(req,res){
+  if(!sameOriginOk(req))return sendHtml(res,403,publicShell("Ditolak","<h2>Permintaan ditolak</h2>"));
+  if(publicRateLimited(req,"booking",8))return sendHtml(res,429,publicShell("Terlalu banyak permintaan","<h2>Coba lagi nanti</h2>"));
+  const form=await readBody(req); if((form.get("website")||"").trim())return redirect(res,"/kamar");
+  const roomId=parseInt(form.get("room_id"),10), name=(form.get("name")||"").trim().slice(0,80);
+  const waRaw=form.get("whatsapp")||"", moveIn=form.get("move_in_date")||"";
+  const duration=Math.min(24,Math.max(1,parseInt(form.get("duration_months"),10)||1));
+  const rooms=await publicRooms(); const r=rooms.find(x=>Number(x.id)===roomId);
+  if(!r||r.occupied||r.held||name.length<2||!isValidWaNumber(waRaw)||!validDate(moveIn)||moveIn<todayISO()||form.get("consent")!=="1")
+    return sendHtml(res,400,publicShell("Booking belum valid","<h2>Periksa data booking</h2><p>Kamar mungkin baru terisi, atau nama, WhatsApp, dan tanggal masuk belum valid.</p><p><a href=\"/kamar\">Kembali</a></p>"));
+  const full=(await dbQuery("SELECT owner_id,kost_id FROM rooms WHERE id=?",[roomId]))[0];
+  const dp=r.deposit_amount||Math.ceil(r.price*0.3/1000)*1000;
+  const token=crypto.randomBytes(32).toString("base64url");
+  await dbExecute(`INSERT INTO bookings(owner_id,kost_id,room_id,applicant_name,applicant_whatsapp,move_in_date,duration_months,monthly_price,electricity_fee,deposit_amount,token_hash,expires_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,datetime('now','+24 hours'))`,[full.owner_id,full.kost_id,roomId,name,normalizeWa(waRaw),moveIn,duration,r.price,r.electricity_fee||0,dp,tokenHash(token)]);
+  return redirect(res,"/booking/"+token);
+}
+async function bookingByToken(token){
+  await dbExecute("UPDATE bookings SET status='expired',updated_at=datetime('now') WHERE status='pending_payment' AND expires_at<datetime('now')");
+  const rows=await dbQuery(`SELECT b.*,r.name AS room_name,k.name AS kost_name,k.city,k.address,o.name AS owner_name,o.payment_info
+    FROM bookings b JOIN rooms r ON r.id=b.room_id LEFT JOIN kosts k ON k.id=b.kost_id JOIN owners o ON o.id=b.owner_id
+    WHERE b.token_hash=?`,[tokenHash(token)]); return rows[0]||null;
+}
+function bookingStatusLabel(s){return {pending_payment:"Menunggu DP",dp_verified:"DP terverifikasi",contract_accepted:"Kontrak diterima",confirmed:"Booking terkonfirmasi",rejected:"Ditolak",expired:"Kedaluwarsa",cancelled:"Dibatalkan"}[s]||s;}
+async function ensureContract(b){
+  let rows=await dbQuery("SELECT * FROM contracts WHERE booking_id=?",[b.id]); if(rows.length)return rows[0];
+  const no="KTR-"+new Date().getUTCFullYear()+"-"+String(b.id).padStart(6,"0");
+  const body=`PERJANJIAN SEWA KAMAR KOS\nNomor: ${no}\n\nPemilik: ${b.owner_name}\nPenyewa: ${b.applicant_name}\nKost: ${b.kost_name||"-"}${b.address?", "+b.address:""}${b.city?", "+b.city:""}\nKamar: ${b.room_name}\nTanggal masuk: ${b.move_in_date}\nDurasi awal: ${b.duration_months} bulan\nSewa: ${rp(b.monthly_price)} per bulan\nListrik: ${b.electricity_fee?rp(b.electricity_fee)+" per bulan":"sesuai ketentuan pemilik"}\nDP booking: ${rp(b.deposit_amount)}\n\nPenyewa wajib membayar sewa tepat waktu, menjaga kamar dan fasilitas, mematuhi tata tertib kost, serta memberi tahu pemilik bila ada kerusakan. Pemilik wajib menyediakan kamar sesuai listing dan mencatat pembayaran yang terverifikasi. Perpanjangan, pengakhiran, pengembalian DP, dan denda mengikuti kesepakatan tertulis kedua pihak serta hukum yang berlaku. Penerimaan digital di halaman ini mencatat nama, waktu, dan versi kontrak.`;
+  await dbExecute("INSERT INTO contracts(owner_id,booking_id,contract_no,body) VALUES(?,?,?,?)",[b.owner_id,b.id,no,body]);
+  rows=await dbQuery("SELECT * FROM contracts WHERE booking_id=?",[b.id]); return rows[0];
+}
+async function bookingPage(token,msg=""){
+  const b=await bookingByToken(token); if(!b)return null;
+  const proofs=await dbQuery("SELECT method,amount,status,created_at,review_note FROM payment_submissions WHERE booking_id=? ORDER BY id DESC",[b.id]);
+  let contractHtml="";
+  if(["dp_verified","contract_accepted","confirmed"].includes(b.status)){
+    const c=await ensureContract(b);
+    contractHtml=`<h3>Kontrak digital ${esc(c.contract_no)}</h3><pre style="white-space:pre-wrap;background:#fff;border:1px solid #e6d7be;border-radius:14px;padding:16px">${esc(c.body)}</pre>${c.accepted_at?`<div class="okbox">Diterima oleh ${esc(c.accepted_name)} pada ${esc(c.accepted_at)} UTC.</div>`:`<form method="post" action="/booking/${esc(token)}/accept-contract"><label>Nama lengkap sesuai identitas</label><input name="accepted_name" required maxlength="80"><label><input type="checkbox" name="agree" value="1" required> Saya membaca dan menerima kontrak ini.</label><p><button class="btn" type="submit">Terima kontrak</button></p></form>`}`;
+  }
+  const proofForm=["pending_payment","dp_verified"].includes(b.status)?`<h3>Bayar DP ${rp(b.deposit_amount)}</h3><p>${esc(b.payment_info||"Minta instruksi QRIS, transfer, atau e-wallet kepada pemilik, lalu unggah buktinya di sini.")}</p><form method="post" enctype="multipart/form-data" action="/booking/${esc(token)}/proof"><label>Metode</label><select name="method"><option value="qris">QRIS</option><option value="transfer">Transfer bank</option><option value="ewallet">E-wallet</option><option value="cash">Tunai</option></select><label>Nominal dibayar</label><input name="amount" type="number" min="1" value="${b.deposit_amount}" required><label>Nama pengirim</label><input name="payer_name" maxlength="80"><label>Referensi transaksi</label><input name="reference" maxlength="100"><label>Bukti JPG, PNG, WebP, atau PDF maks 2 MB</label><input name="proof" type="file" accept="image/jpeg,image/png,image/webp,application/pdf" required><p><button class="btn" type="submit">Unggah bukti DP</button></p></form>`:"";
+  const maint=b.status==="confirmed"?`<h3>Lapor kerusakan</h3><form method="post" action="/booking/${esc(token)}/maintenance"><label>Judul</label><input name="title" required maxlength="100"><label>Detail</label><textarea name="description" maxlength="500"></textarea><label>Prioritas</label><select name="priority"><option value="normal">Normal</option><option value="high">Tinggi</option><option value="low">Rendah</option></select><p><button class="btn secondary" type="submit">Kirim laporan</button></p></form>`:"";
+  return publicShell("Status Booking",`${msg?`<div class="okbox">${esc(msg)}</div>`:""}<article class="item"><h2>${esc(b.kost_name||"Kost")} · ${esc(b.room_name)}</h2><p>Status: <span class="badge pending">${esc(bookingStatusLabel(b.status))}</span></p><p>Nama: ${esc(b.applicant_name)}<br>Masuk: ${esc(b.move_in_date)} · ${b.duration_months} bulan<br>Sewa ${rp(b.monthly_price)} / bulan${b.electricity_fee?" + listrik "+rp(b.electricity_fee):""}<br>DP ${rp(b.deposit_amount)} · batas ${esc(b.expires_at)} UTC</p><p class="muted">Simpan link ini. Link adalah kunci akses booking dan kontrak Anda.</p>${proofForm}${proofs.length?`<h3>Bukti pembayaran</h3>${proofs.map(p=>`<div class="item">${esc(p.method)} · ${rp(p.amount)} · <strong>${esc(p.status)}</strong><br><span class="muted">${esc(p.created_at)} ${esc(p.review_note||"")}</span></div>`).join("")}`:""}${contractHtml}${maint}</article>`);
+}
+async function handleBookingAction(req,res,token,action){
+  if(!sameOriginOk(req))return sendHtml(res,403,publicShell("Ditolak","<h2>Permintaan ditolak</h2>"));
+  if(publicRateLimited(req,"booking-action",20))return sendHtml(res,429,publicShell("Terlalu banyak permintaan","<h2>Coba lagi nanti</h2>"));
+  const b=await bookingByToken(token); if(!b)return sendHtml(res,404,publicShell("Tidak ditemukan","<h2>Link tidak valid</h2>"));
+  try{
+    if(action==="proof"){
+      if(!["pending_payment","dp_verified"].includes(b.status))throw new Error("status");
+      const form=await readMultipart(req), file=form.file("proof"), mime=detectUpload(file,true);
+      const method=["qris","transfer","ewallet","cash"].includes(form.get("method"))?form.get("method"):"";
+      const amount=parseInt(form.get("amount"),10);
+      if(!mime||!method||!Number.isFinite(amount)||amount<=0||amount>100000000)throw new Error("proof");
+      await dbExecute(`INSERT INTO payment_submissions(owner_id,booking_id,method,amount,payer_name,reference,proof_name,proof_mime,proof_data)
+        VALUES(?,?,?,?,?,?,?,?,?)`,[b.owner_id,b.id,method,amount,form.get("payer_name").slice(0,80),form.get("reference").slice(0,100),file.filename,mime,file.data.toString("base64")]);
+      return redirect(res,"/booking/"+token+"?msg="+encodeURIComponent("Bukti DP terkirim dan menunggu verifikasi pemilik."));
+    }
+    const form=await readBody(req);
+    if(action==="accept-contract"){
+      if(b.status!=="dp_verified"||form.get("agree")!=="1")throw new Error("contract");
+      const accepted=(form.get("accepted_name")||"").trim().slice(0,80); if(accepted.length<2)throw new Error("name");
+      const c=await ensureContract(b);
+      await dbExecute("UPDATE contracts SET status='accepted',accepted_name=?,accepted_at=datetime('now'),accepted_ip_hash=? WHERE id=? AND accepted_at IS NULL",[accepted,tokenHash(clientIp(req)),c.id]);
+      await dbExecute("UPDATE bookings SET status='contract_accepted',updated_at=datetime('now') WHERE id=? AND status='dp_verified'",[b.id]);
+      return redirect(res,"/booking/"+token+"?msg="+encodeURIComponent("Kontrak diterima. Menunggu konfirmasi akhir pemilik."));
+    }
+    if(action==="maintenance"){
+      if(b.status!=="confirmed")throw new Error("maintenance");
+      const title=(form.get("title")||"").trim().slice(0,100); if(!title)throw new Error("title");
+      const priority=["low","normal","high"].includes(form.get("priority"))?form.get("priority"):"normal";
+      await dbExecute("INSERT INTO maintenance_requests(owner_id,kost_id,room_id,tenant_id,title,description,priority) VALUES(?,?,?,?,?,?,?)",[b.owner_id,b.kost_id,b.room_id,b.tenant_id,title,(form.get("description")||"").slice(0,500),priority]);
+      return redirect(res,"/booking/"+token+"?msg="+encodeURIComponent("Laporan kerusakan terkirim ke pemilik."));
+    }
+  }catch(e){return sendHtml(res,e.code==="TOO_LARGE"?413:400,publicShell("Belum berhasil","<h2>Data belum valid</h2><p>Periksa status booking, nominal, dan file bukti maks 2 MB.</p><p><a href=\"/booking/"+esc(token)+"\">Kembali</a></p>"));}
+  return sendHtml(res,400,publicShell("Belum berhasil","<h2>Aksi tidak dikenal</h2>"));
+}
+async function serveRoomPhoto(res,id){
+  const rows=await dbQuery(`SELECT r.photo_mime,r.photo_data FROM rooms r JOIN kosts k ON k.id=r.kost_id
+    WHERE r.id=? AND r.public_enabled=1 AND k.public_enabled=1 AND r.photo_data<>''`,[id]);
+  if(!rows.length)return sendHtml(res,404,publicShell("Foto tidak ditemukan","<h2>Foto tidak ditemukan</h2>"));
+  const data=Buffer.from(rows[0].photo_data,"base64");
+  res.writeHead(200,{"Content-Type":rows[0].photo_mime,"Content-Length":data.length,"Cache-Control":"public, max-age=3600"});return res.end(data);
+}
+function gatewayStatus(){return PAYMENT_GATEWAY_PROVIDER&&PAYMENT_GATEWAY_SECRET?"adapter terkonfigurasi, menunggu aktivasi provider":"nonaktif, kredensial gateway belum diatur";}
+async function listingPage(session,msg=""){
+  const ownerId=session.uid;
+  const kosts=await dbQuery("SELECT * FROM kosts WHERE owner_id=? ORDER BY name",[ownerId]);
+  const rooms=await dbQuery(`SELECT r.*,k.name AS kost_name,EXISTS(SELECT 1 FROM tenants t WHERE t.room_id=r.id AND t.active=1) AS occupied FROM rooms r LEFT JOIN kosts k ON k.id=r.kost_id WHERE r.owner_id=? ORDER BY k.name,r.name`,[ownerId]);
+  const bookings=await dbQuery(`SELECT b.*,r.name AS room_name,k.name AS kost_name FROM bookings b JOIN rooms r ON r.id=b.room_id LEFT JOIN kosts k ON k.id=b.kost_id WHERE b.owner_id=? ORDER BY b.id DESC LIMIT 50`,[ownerId]);
+  const proofs=await dbQuery(`SELECT p.*,b.applicant_name,r.name AS room_name FROM payment_submissions p LEFT JOIN bookings b ON b.id=p.booking_id LEFT JOIN rooms r ON r.id=b.room_id WHERE p.owner_id=? ORDER BY p.id DESC LIMIT 50`,[ownerId]);
+  const kostHtml=kosts.map(k=>`<form class="item" method="post" action="/listing/kost"><input type="hidden" name="kost_id" value="${k.id}"><strong>${esc(k.name)}</strong> <span class="muted">${esc(k.city||"")}</span><label><input type="checkbox" name="public_enabled" value="1" ${k.public_enabled?"checked":""}> Tampilkan kost ini di /kamar</label><label>Deskripsi publik</label><textarea name="public_description" maxlength="500">${esc(k.public_description||"")}</textarea><button class="btn secondary small" type="submit">Simpan kost</button></form>`).join("");
+  const roomHtml=rooms.map(r=>`<form class="item" method="post" enctype="multipart/form-data" action="/listing/room"><input type="hidden" name="room_id" value="${r.id}"><strong>${esc(r.kost_name||"Tanpa kost")} · ${esc(r.name)}</strong> <span class="badge ${r.occupied?"pending":"paid"}">${r.occupied?"Terisi":"Kosong"}</span><label><input type="checkbox" name="public_enabled" value="1" ${r.public_enabled?"checked":""}> Publikasikan kamar</label><label>Tipe kamar</label><input name="room_type" maxlength="80" value="${esc(r.room_type||"")}" placeholder="AC, kamar mandi dalam"><label>Fasilitas</label><input name="facilities" maxlength="300" value="${esc(r.facilities||"")}" placeholder="Kasur, lemari, WiFi, parkir"><label>Deskripsi</label><textarea name="description" maxlength="500">${esc(r.description||"")}</textarea><label>DP booking (0 = otomatis 30 persen)</label><input name="deposit_amount" type="number" min="0" value="${r.deposit_amount||0}"><label>Biaya listrik per bulan</label><input name="electricity_fee" type="number" min="0" value="${r.electricity_fee||0}"><label>URL foto</label><input name="photo_url" maxlength="500" value="${esc(r.photo_url||"")}"><label>Atau unggah foto JPG PNG WebP maks 2 MB</label><input name="photo" type="file" accept="image/jpeg,image/png,image/webp"><button class="btn secondary small" type="submit">Simpan kamar</button></form>`).join("");
+  const proofHtml=proofs.map(p=>`<div class="item"><strong>${esc(p.applicant_name||"Pembayaran")}</strong> · ${esc(p.room_name||"")} · ${esc(p.method)} ${rp(p.amount)} · <span class="badge pending">${esc(p.status)}</span><br><span class="muted">${esc(p.payer_name||"")} ${esc(p.reference||"")} · ${esc(p.created_at)}</span><p><a class="btn secondary small" href="/listing/proof/${p.id}" target="_blank" rel="noopener">Lihat bukti</a></p>${p.status==="pending"?`<form method="post" action="/listing/payment-review" style="display:flex;gap:8px;flex-wrap:wrap"><input type="hidden" name="submission_id" value="${p.id}"><input name="review_note" maxlength="200" placeholder="Catatan"><button class="btn small" name="decision" value="verified" type="submit">Verifikasi</button><button class="btn secondary small" name="decision" value="rejected" type="submit">Tolak</button></form>`:""}</div>`).join("");
+  const bookingHtml=bookings.map(b=>`<div class="item"><strong>${esc(b.applicant_name)}</strong> · ${esc(b.kost_name||"")} ${esc(b.room_name)}<br><span class="muted">WA ${esc(b.applicant_whatsapp)} · masuk ${esc(b.move_in_date)} · DP ${rp(b.deposit_amount)} · batas ${esc(b.expires_at)} UTC</span><br><span class="badge pending">${esc(bookingStatusLabel(b.status))}</span>${["contract_accepted"].includes(b.status)?`<form method="post" action="/listing/booking-action"><input type="hidden" name="booking_id" value="${b.id}"><button class="btn small" name="action" value="confirm" type="submit">Konfirmasi dan jadikan penyewa</button></form>`:""}${["pending_payment","dp_verified","contract_accepted"].includes(b.status)?`<form method="post" action="/listing/booking-action"><input type="hidden" name="booking_id" value="${b.id}"><button class="btn secondary small" name="action" value="reject" type="submit">Tolak booking</button></form>`:""}</div>`).join("");
+  return layout("Listing dan Booking",session,`<h2>Listing publik dan booking</h2>${msg?`<div class="okbox">${esc(msg)}</div>`:""}<div class="okbox">Halaman publik: <a href="/kamar" target="_blank" rel="noopener">/kamar</a>. Kost dan kamar hanya tampil bila keduanya diaktifkan. Nama penyewa tidak pernah ditampilkan.</div><div class="item"><strong>Payment gateway:</strong> ${esc(gatewayStatus())}. QRIS, transfer, dan e-wallet manual tetap berjalan lewat unggah bukti dan verifikasi pemilik. Kredensial gateway hanya lewat environment server, tidak disimpan di database.</div><h2>Kost</h2>${kostHtml||emptyState("Belum ada kost.")}<h2>Kamar</h2>${roomHtml||emptyState("Belum ada kamar.")}<h2>Verifikasi pembayaran</h2>${proofHtml||emptyState("Belum ada bukti pembayaran.")}<h2>Booking masuk</h2>${bookingHtml||emptyState("Belum ada booking.")}`);
+}
+async function handleListingKost(req,res,session){
+  if(!sameOriginOk(req))return sendHtml(res,403,"Ditolak"); const f=await readBody(req);
+  await dbExecute("UPDATE kosts SET public_enabled=?,public_description=? WHERE id=? AND owner_id=?",[f.get("public_enabled")==="1"?1:0,(f.get("public_description")||"").slice(0,500),parseInt(f.get("kost_id"),10),session.uid]);
+  return redirect(res,"/listing?msg="+encodeURIComponent("Listing kost disimpan."));
+}
+async function handleListingRoom(req,res,session){
+  if(!sameOriginOk(req))return sendHtml(res,403,"Ditolak");
+  try{const f=await readMultipart(req), roomId=parseInt(f.get("room_id"),10);
+    const rows=await dbQuery("SELECT id FROM rooms WHERE id=? AND owner_id=?",[roomId,session.uid]); if(!rows.length)return sendHtml(res,404,"Tidak ditemukan");
+    const photo=f.file("photo"); let mime=null,data="";
+    if(photo){mime=detectUpload(photo,false); if(!mime)throw new Error("photo"); data=photo.data.toString("base64");}
+    const deposit=Math.max(0,parseInt(f.get("deposit_amount"),10)||0), electric=Math.max(0,parseInt(f.get("electricity_fee"),10)||0);
+    await dbExecute(`UPDATE rooms SET public_enabled=?,room_type=?,facilities=?,description=?,deposit_amount=?,electricity_fee=?,photo_url=?${photo?",photo_mime=?,photo_data=?":""} WHERE id=? AND owner_id=?`,
+      [f.get("public_enabled")==="1"?1:0,f.get("room_type").slice(0,80),f.get("facilities").slice(0,300),f.get("description").slice(0,500),deposit,electric,safePhotoUrl(f.get("photo_url")),...(photo?[mime,data]:[]),roomId,session.uid]);
+    return redirect(res,"/listing?msg="+encodeURIComponent("Listing kamar disimpan."));
+  }catch(e){return sendHtml(res,e.code==="TOO_LARGE"?413:400,await listingPage(session,"Foto belum valid atau terlalu besar. Gunakan JPG, PNG, atau WebP maks 2 MB."));}
+}
+async function handlePaymentReview(req,res,session){
+  if(!sameOriginOk(req))return sendHtml(res,403,"Ditolak"); const f=await readBody(req);
+  const id=parseInt(f.get("submission_id"),10), decision=f.get("decision")==="verified"?"verified":"rejected";
+  const rows=await dbQuery("SELECT * FROM payment_submissions WHERE id=? AND owner_id=? AND status='pending'",[id,session.uid]);
+  if(!rows.length)return sendHtml(res,404,"Tidak ditemukan");
+  await dbExecute("UPDATE payment_submissions SET status=?,review_note=?,reviewed_at=datetime('now') WHERE id=? AND owner_id=?",[decision,(f.get("review_note")||"").slice(0,200),id,session.uid]);
+  if(decision==="verified"&&rows[0].booking_id){
+    await dbExecute("UPDATE bookings SET status='dp_verified',updated_at=datetime('now') WHERE id=? AND owner_id=? AND status='pending_payment'",[rows[0].booking_id,session.uid]);
+    const b=(await dbQuery(`SELECT b.*,r.name AS room_name,k.name AS kost_name,k.city,k.address,o.name AS owner_name,o.payment_info FROM bookings b JOIN rooms r ON r.id=b.room_id LEFT JOIN kosts k ON k.id=b.kost_id JOIN owners o ON o.id=b.owner_id WHERE b.id=?`,[rows[0].booking_id]))[0];
+    if(b)await ensureContract(b);
+  }
+  return redirect(res,"/listing?msg="+encodeURIComponent("Bukti pembayaran "+decision+"."));
+}
+async function handleOwnerBookingAction(req,res,session){
+  if(!sameOriginOk(req))return sendHtml(res,403,"Ditolak"); const f=await readBody(req), id=parseInt(f.get("booking_id"),10);
+  const rows=await dbQuery("SELECT * FROM bookings WHERE id=? AND owner_id=?",[id,session.uid]); if(!rows.length)return sendHtml(res,404,"Tidak ditemukan");
+  const b=rows[0];
+  if(f.get("action")==="reject"){await dbExecute("UPDATE bookings SET status='rejected',updated_at=datetime('now') WHERE id=? AND owner_id=? AND status IN ('pending_payment','dp_verified','contract_accepted')",[id,session.uid]);}
+  else if(f.get("action")==="confirm"&&b.status==="contract_accepted"){
+    const occupied=await dbQuery("SELECT id FROM tenants WHERE room_id=? AND owner_id=? AND active=1",[b.room_id,session.uid]);
+    if(occupied.length)return sendHtml(res,409,await listingPage(session,"Kamar sudah terisi, booking tidak dikonfirmasi."));
+    const dueDay=Math.min(28,Math.max(1,parseInt(b.move_in_date.slice(8,10),10)||1));
+    const ins=await dbExecute("INSERT INTO tenants(owner_id,room_id,name,whatsapp,due_day) VALUES(?,?,?,?,?)",[session.uid,b.room_id,b.applicant_name,b.applicant_whatsapp,dueDay]);
+    await dbExecute("UPDATE bookings SET status='confirmed',tenant_id=?,updated_at=datetime('now') WHERE id=? AND owner_id=?",[Number(ins.lastId),id,session.uid]);
+  }
+  return redirect(res,"/listing?msg="+encodeURIComponent("Booking diperbarui."));
+}
+async function serveProof(res,session,id){
+  const rows=await dbQuery("SELECT proof_name,proof_mime,proof_data FROM payment_submissions WHERE id=? AND owner_id=?",[id,session.uid]);
+  if(!rows.length||!rows[0].proof_data)return sendHtml(res,404,"Tidak ditemukan");
+  const data=Buffer.from(rows[0].proof_data,"base64");
+  res.writeHead(200,{"Content-Type":rows[0].proof_mime,"Content-Length":data.length,"Content-Disposition":"inline; filename=\"bukti-pembayaran\"","Cache-Control":"private, no-store"});return res.end(data);
+}
+async function handleGatewayWebhook(req,res){
+  if(!PAYMENT_GATEWAY_PROVIDER||!PAYMENT_GATEWAY_SECRET){res.writeHead(501,{"Content-Type":"application/json"});return res.end(JSON.stringify({ok:false,error:"payment gateway disabled"}));}
+  const raw=await readRawBody(req,1024*1024).catch(()=>null); if(!raw){res.writeHead(413,{"Content-Type":"application/json"});return res.end('{"ok":false}');}
+  const sig=String(req.headers["x-payment-signature"]||"");
+  const expected=crypto.createHmac("sha256",PAYMENT_GATEWAY_SECRET).update(raw).digest("hex");
+  if(!constantTimeEqual(sig,expected)){res.writeHead(401,{"Content-Type":"application/json"});return res.end('{"ok":false}');}
+  // Adapter boundary only. Provider-specific event mapping is enabled after
+  // fx chooses a gateway and supplies credentials through Secure Vault/env.
+  res.writeHead(202,{"Content-Type":"application/json"});return res.end(JSON.stringify({ok:true,provider:PAYMENT_GATEWAY_PROVIDER,status:"accepted_for_mapping"}));
+}
+
 function cronSecretOk(req) {
   if (!CRON_SECRET) return false;
   const given = req.headers["x-cron-secret"] || "";
@@ -2880,6 +3656,17 @@ const server = http.createServer(async (req, res) => {
     if (path === "/minta-akses" && method === "POST") {
       return await handleRequestAccess(req, res);
     }
+    if (path === "/kamar" && method === "GET") return sendHtml(res, 200, await publicRoomsPage(url));
+    const publicRoomMatch = path.match(/^\/kamar\/(\d+)$/);
+    if (publicRoomMatch && method === "GET") { const page=await publicRoomPage(parseInt(publicRoomMatch[1],10)); return page?sendHtml(res,200,page):sendHtml(res,404,publicShell("Kamar tidak ditemukan","<h2>Kamar tidak ditemukan</h2><p><a href=\"/kamar\">Lihat kamar lain</a></p>")); }
+    if (path === "/booking" && method === "POST") return await handleCreateBooking(req,res);
+    const bookingMatch = path.match(/^\/booking\/([A-Za-z0-9_-]{32,})$/);
+    if (bookingMatch && method === "GET") { const page=await bookingPage(bookingMatch[1], url.searchParams.get("msg")||""); return page?sendHtml(res,200,page):sendHtml(res,404,publicShell("Booking tidak ditemukan","<h2>Link booking tidak valid</h2>")); }
+    const bookingAction = path.match(/^\/booking\/([A-Za-z0-9_-]{32,})\/(proof|accept-contract|maintenance)$/);
+    if (bookingAction && method === "POST") return await handleBookingAction(req,res,bookingAction[1],bookingAction[2]);
+    const roomPhotoMatch = path.match(/^\/listing\/photo\/(\d+)$/);
+    if (roomPhotoMatch && method === "GET") return await serveRoomPhoto(res,parseInt(roomPhotoMatch[1],10));
+    if (path === "/webhooks/payment-gateway" && method === "POST") return await handleGatewayWebhook(req,res);
 
     if (!session) return redirect(res, "/login");
 
@@ -2899,6 +3686,7 @@ const server = http.createServer(async (req, res) => {
 
     if (session.role === "admin") {
       if (path === "/admin" && method === "GET") return sendHtml(res, 200, await adminPage(session, null, {q:url.searchParams.get("q")||"",status:url.searchParams.get("status")||"all"}));
+      if (path === "/admin/inventory" && method === "GET") return sendHtml(res, 200, await adminInventoryPage(session, {q:url.searchParams.get("q")||"",occupancy:url.searchParams.get("occupancy")||"all"}));
       if (path === "/admin/owners" && method === "POST") return await handleCreateOwner(req, res, session);
       if (path === "/admin/owners/deactivate" && method === "POST") return await handleSetOwnerActive(req, res, session, false);
       if (path === "/admin/owners/activate" && method === "POST") return await handleSetOwnerActive(req, res, session, true);
@@ -2935,6 +3723,22 @@ const server = http.createServer(async (req, res) => {
       return redirect(res, "/payments");
     }
     if (path === "/payments/mark" && method === "POST") return await handleMarkPaid(req, res, session);
+    if (path === "/reconciliation" && method === "GET") return sendHtml(res, 200, await reconciliationPage(session, url.searchParams.get("period") || currentPeriod()));
+    if (path === "/reconciliation" && method === "POST") return await handleReconciliation(req, res, session);
+    if (path === "/timeline" && method === "GET") return sendHtml(res, 200, await timelinePage(session));
+    if (path === "/revenue.csv" && method === "GET") return await revenueCsv(req, res, session, url);
+    if (path === "/maintenance" && method === "GET") return sendHtml(res, 200, await maintenancePage(session, {status:url.searchParams.get("status")||"active"}));
+    if (path === "/maintenance" && method === "POST") return await handleCreateMaintenance(req, res, session);
+    if (path === "/maintenance/update" && method === "POST") return await handleUpdateMaintenance(req, res, session);
+    if (path === "/bulk-notifications" && method === "GET") return sendHtml(res, 200, await bulkPage(session));
+    if (path === "/bulk-notifications" && method === "POST") return await handleBulkQueue(req, res, session);
+    if (path === "/listing" && method === "GET") return sendHtml(res, 200, await listingPage(session, url.searchParams.get("msg")||""));
+    if (path === "/listing/kost" && method === "POST") return await handleListingKost(req,res,session);
+    if (path === "/listing/room" && method === "POST") return await handleListingRoom(req,res,session);
+    if (path === "/listing/payment-review" && method === "POST") return await handlePaymentReview(req,res,session);
+    if (path === "/listing/booking-action" && method === "POST") return await handleOwnerBookingAction(req,res,session);
+    const proofMatch = path.match(/^\/listing\/proof\/(\d+)$/);
+    if (proofMatch && method === "GET") return await serveProof(res,session,parseInt(proofMatch[1],10));
     if (path === "/settings" && method === "GET") return sendHtml(res, 200, await settingsPage(session));
     if (path === "/settings" && method === "POST") return await handleSaveSettings(req, res, session);
 
@@ -2962,7 +3766,7 @@ function listenWithRetry(attemptsLeft) {
     }
   });
   server.listen(PORT, "0.0.0.0", () => {
-    console.log("Kost Tracker v3.4.0 listening on port " + PORT);
+    console.log("Kost Tracker v3.6.0 listening on port " + PORT);
   });
 }
 
@@ -2976,6 +3780,10 @@ async function start() {
   setInterval(() => {
     runDailyChecks().catch((err) => console.error("[checks] scheduled run failed:", err));
   }, CHECK_INTERVAL_MS);
+  processBulkNotificationQueue().catch((err) => console.error("[bulk] startup run failed:", err));
+  setInterval(() => {
+    processBulkNotificationQueue().catch((err) => console.error("[bulk] scheduled run failed:", err));
+  }, 60 * 1000);
 }
 
 if (require.main === module) {
@@ -2990,6 +3798,6 @@ module.exports = {
   activeWaProvider, sendReceiptForPayment, buildTenantMessage,
   buildReceiptMessage, receiptNumber, parseTenantOffsets, isValidWaNumber,
   clientIp, accessRateLimited, accessHits, loginGuards, loginLockedMinutes,
-  flushAdminAlertSummary,
+  flushAdminAlertSummary, processBulkNotificationQueue,
   server,
 };
