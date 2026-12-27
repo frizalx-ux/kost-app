@@ -67,16 +67,28 @@ const hashPw = (pw) => { const s = crypto.randomBytes(16).toString("hex"); retur
   // Reset A payment to unpaid for bulk; B payment must never queue from A.
   run("UPDATE payments SET status='unpaid', received_amount=0, paid_at=NULL WHERE id=?", pa);
   r = await get("/bulk-notifications", ownerA);
-  check("bulk preview owner scoped", r.text.includes("Tenant A") && !r.text.includes("Tenant B") && r.text.includes("Tidak ada yang terkirim sebelum"));
+  check("bulk preview owner scoped", r.text.includes("Tenant A") && !r.text.includes("Tenant B") && r.text.includes("satu pesan per penghuni"));
+  check("bulk masked number and dialog", r.text.includes("WA \u2022\u2022\u20220011") && !r.text.includes("6281200000011") && r.text.includes("bulk-dialog") && r.text.includes("safe-area-inset-bottom"));
+  const bulkToken = (r.text.match(/name="review_token" value="([a-f0-9]+)"/) || [])[1];
+  const bulkKey = (r.text.match(/name="idempotency_key" value="([^"]+)"/) || [])[1];
+  check("bulk review token and idempotency key issued", !!bulkToken && !!bulkKey);
+  check("csv formula variants neutralized", ["=x"," +x","\t@x","\uFF1Dx","-x"].every((v)=>app.csvCell(v).startsWith("\"'")) && app.csvCell(850000)==="850000");
   const before = waha.calls.length;
   r = await post("/bulk-notifications", ownerA, { payment_id: [pa, pb], template: "Halo {nama}, tagihan {jumlah} tempo {tempo}. Terima kasih." });
   check("bulk requires approval", r.status === 400 && one("SELECT COUNT(*) c FROM bulk_notification_queue").c === 0 && waha.calls.length === before);
-  r = await post("/bulk-notifications", ownerA, { payment_id: [pa, pb], template: "Halo {nama}, tagihan {jumlah} tempo {tempo}. Terima kasih.", confirm: "1" });
+  r = await post("/bulk-notifications", ownerA, { payment_id: [pa, pb], period, review_token: "stale", idempotency_key: bulkKey, template: "Halo {nama}, tagihan {jumlah} tempo {tempo}. Terima kasih.", confirm: "1" });
+  check("bulk stale review rejected 409", r.status === 409 && one("SELECT COUNT(*) c FROM bulk_notification_queue").c === 0);
+  r = await post("/bulk-notifications", ownerA, { payment_id: [pa, pb], period, review_token: bulkToken, idempotency_key: bulkKey, template: "Halo {nama}, tagihan {jumlah} tempo {tempo}. Terima kasih.", confirm: "1" });
   await new Promise((resolve) => setTimeout(resolve, 100));
   const q = db.prepare("SELECT * FROM bulk_notification_queue").all();
   check("bulk queues only own unpaid and sends once", r.status === 200 && q.length === 1 && q[0].payment_id === pa && q[0].status === "sent" && waha.calls.length === before + 1);
-  r = await post("/bulk-notifications", ownerA, { payment_id: [pa], template: "Halo {nama}, tagihan {jumlah} tempo {tempo}. Terima kasih.", confirm: "1" });
-  check("bulk dedupe 24h", one("SELECT COUNT(*) c FROM bulk_notification_queue").c === 1 && r.text.includes("1 dilewati"));
+  r = await post("/bulk-notifications", ownerA, { payment_id: [pa], period, review_token: bulkToken, idempotency_key: bulkKey, template: "Halo {nama}, tagihan {jumlah} tempo {tempo}. Terima kasih.", confirm: "1" });
+  check("bulk idempotent resubmit deduped", one("SELECT COUNT(*) c FROM bulk_notification_queue").c === 1 && r.text.includes("1 dilewati"));
+  // Partial mutation held from bulk; dashboard period scope excludes other period.
+  run("UPDATE payments SET received_amount=100000 WHERE id=?", pa);
+  const heldReview = await app.bulkReview(a, period);
+  check("bulk unresolved partial held", heldReview.eligible.length === 0 && heldReview.held.length === 1 && heldReview.held[0].reason.includes("mutasi"));
+  run("UPDATE payments SET received_amount=0 WHERE id=?", pa);
   r = await get("/", ownerA);
   check("P1 room status preserved", r.text.includes("Status Kamar") && r.text.includes("A1"));
   r = await get("/admin", admin);

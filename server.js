@@ -536,6 +536,10 @@ const SCHEMA_STATEMENTS = [
      accepted_name TEXT NOT NULL DEFAULT '', accepted_at TEXT, accepted_ip_hash TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL DEFAULT (datetime('now'))
    )`,
+  `CREATE TABLE IF NOT EXISTS demo_audit(
+     id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL REFERENCES owners(id),
+     action TEXT NOT NULL, rows_deleted INTEGER NOT NULL DEFAULT 0,
+     created_at TEXT NOT NULL DEFAULT (datetime('now')))`,
 ];
 
 async function addColumnIfMissing(table, column, ddl) {
@@ -624,6 +628,13 @@ async function migrate() {
   await addColumnIfMissing("rooms", "deposit_amount", "deposit_amount INTEGER NOT NULL DEFAULT 0");
   await addColumnIfMissing("rooms", "electricity_fee", "electricity_fee INTEGER NOT NULL DEFAULT 0");
   await addColumnIfMissing("payments", "utility_amount", "utility_amount INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing("owners", "demo_seeded_at", "demo_seeded_at TEXT");
+  await addColumnIfMissing("owners", "demo_cleared_at", "demo_cleared_at TEXT");
+  for (const table of ["kosts", "rooms", "tenants", "payments", "maintenance_requests"]) {
+    await addColumnIfMissing(table, "is_demo", "is_demo INTEGER NOT NULL DEFAULT 0");
+  }
+  await addColumnIfMissing("bulk_notification_queue", "idempotency_key", "idempotency_key TEXT");
+  await dbExecute("CREATE UNIQUE INDEX IF NOT EXISTS bulk_queue_idempotency ON bulk_notification_queue(owner_id, idempotency_key, payment_id) WHERE idempotency_key IS NOT NULL");
   await dbExecute("UPDATE bookings SET status='expired', updated_at=datetime('now') WHERE status='pending_payment' AND expires_at < datetime('now')");
   await migrateNotificationsLogV3();
   // Backfill due_date for any legacy payment rows that predate the column.
@@ -665,6 +676,107 @@ async function backfillDefaultKosts() {
   }
 }
 
+
+// Pendopo v2 demo template. Demo rows are owner-scoped and flagged on every
+// business table. Seed only an owner with no real rows; never merge dummy
+// data into an established account.
+async function demoState(ownerId) {
+  const [owner] = await dbQuery("SELECT demo_seeded_at, demo_cleared_at FROM owners WHERE id=?", [ownerId]);
+  const counts = {};
+  for (const [key, table] of [["kosts","kosts"],["rooms","rooms"],["tenants","tenants"],["payments","payments"],["maintenance","maintenance_requests"]]) {
+    const [demo] = await dbQuery(`SELECT COUNT(*) AS c FROM ${table} WHERE owner_id=? AND is_demo=1`, [ownerId]);
+    const [real] = await dbQuery(`SELECT COUNT(*) AS c FROM ${table} WHERE owner_id=? AND is_demo=0`, [ownerId]);
+    counts[key] = { demo: Number(demo.c), real: Number(real.c) };
+  }
+  const demoRows = Object.values(counts).reduce((n, x) => n + x.demo, 0);
+  const realRows = Object.values(counts).reduce((n, x) => n + x.real, 0);
+  return { active: Boolean(owner && owner.demo_seeded_at && demoRows), canSeed: realRows === 0 && demoRows === 0,
+    seededAt: owner ? owner.demo_seeded_at : null, clearedAt: owner ? owner.demo_cleared_at : null,
+    demoRows, realRows, counts };
+}
+async function seedDemoTemplate(ownerId) {
+  const state = await demoState(ownerId);
+  if (!state.canSeed) return false;
+  const period = currentPeriod(); const today = todayISO();
+  const kost = await dbExecute(
+    "INSERT INTO kosts (owner_id,name,city,address,color,public_enabled,is_demo) VALUES (?,?,?,?,?,0,1)",
+    [ownerId, "Kost Contoh Pendopo", "Depok", "Jl. Contoh No. 8", "#0A3A2A"]);
+  const kostId = Number(kost.lastId);
+  const roomData = [["A1",850000,"Kasur, lemari, meja belajar"],["A2",850000,"Kasur, lemari, kipas"],
+    ["A3",900000,"Kasur, lemari, meja belajar"],["B1",950000,"AC, kasur, lemari"],
+    ["B2",950000,"AC, kasur, lemari"],["B3",1000000,"AC, kamar mandi dalam"],
+    ["C1",750000,"Kasur, lemari"],["C2",750000,"Kasur, lemari, sedang perawatan"]];
+  const roomIds = [];
+  for (const [name, price, facilities] of roomData) {
+    const ins = await dbExecute(
+      "INSERT INTO rooms (owner_id,kost_id,name,price,facilities,public_enabled,is_demo) VALUES (?,?,?,?,?,0,1)",
+      [ownerId, kostId, name, price, facilities]);
+    roomIds.push(Number(ins.lastId));
+  }
+  const tenantData = [["Rani Contoh",0,28,"paid",-2],["Bimo Contoh",1,5,"paid",-1],
+    ["Sari Contoh",3,27,"unpaid",2],["Dewi Contoh",4,1,"unpaid",-4],
+    ["Andi Contoh",5,10,"paid",-3],["Maya Contoh",6,15,"unpaid",5]];
+  for (const [name, roomIndex, dueDay, status, dueOffset] of tenantData) {
+    const tenant = await dbExecute(
+      "INSERT INTO tenants (owner_id,room_id,name,whatsapp,due_day,active,is_demo) VALUES (?,?,?,'',?,1,1)",
+      [ownerId, roomIds[roomIndex], name, dueDay]);
+    const amount = roomData[roomIndex][1]; const due = addDaysISO(today, dueOffset);
+    await dbExecute(
+      `INSERT INTO payments (owner_id,tenant_id,period,amount,status,paid_at,due_date,received_amount,reconciled_at,is_demo)
+       VALUES (?,?,?,?,?,?,?,?,?,1)`,
+      [ownerId, Number(tenant.lastId), period, amount, status,
+       status === "paid" ? today : null, due, status === "paid" ? amount : 0,
+       status === "paid" ? today : null]);
+  }
+  const tickets = [["Keran kamar C2 bocor","high","open",7],["Lampu lorong redup","normal","in_progress",null],
+    ["Kunci gerbang diperiksa","low","done",null]];
+  for (const [title, priority, status, roomIndex] of tickets) {
+    await dbExecute(
+      `INSERT INTO maintenance_requests
+       (owner_id,kost_id,room_id,title,description,priority,status,resolved_at,is_demo)
+       VALUES (?,?,?,?,?,?,?,?,1)`,
+      [ownerId, kostId, roomIndex === null ? null : roomIds[roomIndex], title,
+       "Contoh tiket perawatan untuk ditiru format inputnya.", priority, status,
+       status === "done" ? today : null]);
+  }
+  await dbExecute("UPDATE owners SET demo_seeded_at=datetime('now'), demo_cleared_at=NULL WHERE id=?", [ownerId]);
+  await dbExecute("INSERT INTO demo_audit (owner_id,action,rows_deleted) VALUES (?,'seed',0)", [ownerId]);
+  return true;
+}
+async function clearDemoTemplate(ownerId) {
+  let deleted = 0;
+  const statements = [
+    "DELETE FROM bulk_notification_queue WHERE owner_id=? AND payment_id IN (SELECT id FROM payments WHERE owner_id=? AND is_demo=1)",
+    "DELETE FROM notifications_log WHERE owner_id=? AND payment_id IN (SELECT id FROM payments WHERE owner_id=? AND is_demo=1)",
+    "DELETE FROM payment_submissions WHERE owner_id=? AND payment_id IN (SELECT id FROM payments WHERE owner_id=? AND is_demo=1)",
+    "DELETE FROM maintenance_requests WHERE owner_id=? AND is_demo=1",
+    "DELETE FROM payments WHERE owner_id=? AND is_demo=1",
+    "DELETE FROM tenants WHERE owner_id=? AND is_demo=1",
+    "DELETE FROM rooms WHERE owner_id=? AND is_demo=1",
+    "DELETE FROM kosts WHERE owner_id=? AND is_demo=1",
+  ];
+  for (const sql of statements) {
+    const args = sql.includes("payment_id IN") ? [ownerId, ownerId] : [ownerId];
+    deleted += Number((await dbExecute(sql, args)).affected || 0);
+  }
+  await dbExecute("UPDATE owners SET demo_seeded_at=NULL, demo_cleared_at=datetime('now') WHERE id=?", [ownerId]);
+  await dbExecute("INSERT INTO demo_audit (owner_id,action,rows_deleted) VALUES (?,'clear',?)", [ownerId, deleted]);
+  return deleted;
+}
+async function handleDemoState(req, res, session) {
+  const state = await demoState(session.uid);
+  res.writeHead(200, {"Content-Type":"application/json", "Cache-Control":"no-store"});
+  return res.end(JSON.stringify(state));
+}
+async function handleDemoClear(req, res, session) {
+  await readBody(req); await clearDemoTemplate(session.uid); return redirect(res, "/");
+}
+async function handleDemoSeed(req, res, session) {
+  await readBody(req);
+  const seeded = await seedDemoTemplate(session.uid);
+  return redirect(res, seeded ? "/" : "/?demo=blocked");
+}
+
 // ---------------------------------------------------------------------------
 // Monthly payment generation
 // ---------------------------------------------------------------------------
@@ -679,7 +791,7 @@ async function ensurePaymentsForPeriod(ownerId, period) {
        FROM tenants t
        JOIN rooms r ON r.id = t.room_id
        JOIN owners o ON o.id = t.owner_id
-      WHERE t.active = 1 AND o.active = 1` + (ownerId ? " AND t.owner_id = ?" : "");
+      WHERE t.active = 1 AND o.active = 1 AND COALESCE(t.is_demo,0)=0 AND o.demo_seeded_at IS NULL` + (ownerId ? " AND t.owner_id = ?" : "");
   const args = ownerId ? [period, period, ownerId] : [period, period];
   const { affected } = await dbExecute(sql, args);
   return affected;
@@ -861,7 +973,7 @@ async function sendReceiptForPayment(paymentId) {
          JOIN tenants t ON t.id = p.tenant_id
          LEFT JOIN rooms r ON r.id = t.room_id
          LEFT JOIN kosts k ON k.id = r.kost_id
-        WHERE p.id = ? AND o.active = 1`, [paymentId]);
+        WHERE p.id = ? AND o.active = 1 AND COALESCE(p.is_demo,0)=0 AND o.demo_seeded_at IS NULL`, [paymentId]);
     if (!rows.length) return null;
     const row = rows[0];
     if (row.status !== "paid") return null;
@@ -906,7 +1018,7 @@ async function runDailyChecks(now = new Date()) {
        JOIN tenants t ON t.id = p.tenant_id
        LEFT JOIN rooms r ON r.id = t.room_id
        LEFT JOIN kosts k ON k.id = r.kost_id
-      WHERE p.status = 'unpaid' AND p.due_date IS NOT NULL AND o.active = 1`);
+      WHERE p.status = 'unpaid' AND p.due_date IS NOT NULL AND o.active = 1 AND COALESCE(p.is_demo,0)=0 AND o.demo_seeded_at IS NULL`);
 
   let sent = 0, dryRun = 0, failed = 0;
   for (const row of rows) {
@@ -941,7 +1053,7 @@ async function runDailyChecks(now = new Date()) {
        LEFT JOIN rooms r ON r.id = t.room_id
        LEFT JOIN kosts k ON k.id = r.kost_id
       WHERE p.status = 'unpaid' AND p.due_date IS NOT NULL
-        AND t.active = 1 AND o.active = 1 AND o.tenant_reminders_enabled = 1`);
+        AND t.active = 1 AND o.active = 1 AND o.tenant_reminders_enabled = 1 AND COALESCE(p.is_demo,0)=0 AND o.demo_seeded_at IS NULL`);
 
   let tSent = 0, tDryRun = 0, tFailed = 0, tSkipped = 0;
   for (const row of tenantRows) {
@@ -1018,6 +1130,37 @@ function emptyState(text) {
 }
 
 function layout(title, session, content) {
+  const mobilePrimary = session?.role === "admin"
+    ? [["/admin","Admin"],["/admin/inventory","Inventaris"],["/admin/requests","Permintaan"]]
+    : [["/","Dashboard"],["/payments","Pembayaran"],["/rooms","Kamar"],["/tenants","Penyewa"]];
+  const mobileAll = session?.role === "admin"
+    ? [["/admin","Admin"],["/admin/inventory","Inventaris Kost"],["/admin/requests","Permintaan Akses"]]
+    : [["/","Dashboard"],["/rooms","Kamar"],["/tenants","Penyewa"],["/payments","Pembayaran"],["/reconciliation","Rekonsiliasi"],["/timeline","Timeline"],["/maintenance","Perawatan"],["/listing","Listing & Booking"],["/bulk-notifications","Notifikasi Massal"],["/settings","Pengaturan"]];
+  const mobileNav = session ? `
+    <nav class="mobile-nav" aria-label="Menu utama mobile">
+      ${mobilePrimary.map(([href,label]) => `<a href="${href}" data-nav-path="${href}"><span class="mobile-nav-dot" aria-hidden="true"></span><span>${label}</span></a>`).join("")}
+      <button type="button" class="mobile-more" data-nav-more aria-haspopup="dialog" aria-controls="mobile-menu-sheet"><span class="mobile-nav-dot" aria-hidden="true"></span><span>Lainnya</span></button>
+    </nav>
+    <dialog id="mobile-menu-sheet" class="mobile-sheet" aria-labelledby="mobile-sheet-title">
+      <div class="mobile-sheet-head"><h2 id="mobile-sheet-title">Semua menu</h2><button type="button" class="mobile-sheet-close" data-sheet-close aria-label="Tutup menu">Tutup</button></div>
+      <div class="mobile-sheet-grid">
+        ${mobileAll.map(([href,label]) => `<a href="${href}" data-nav-path="${href}">${label}</a>`).join("")}
+      </div>
+      <form method="post" action="/logout" class="mobile-sheet-logout"><button type="submit">Keluar (${esc(session.name)})</button></form>
+    </dialog>
+    <script>
+    (function(){
+      var path=location.pathname, primary=${JSON.stringify(mobilePrimary.map(x=>x[0]))};
+      document.querySelectorAll("[data-nav-path]").forEach(function(a){
+        if(a.getAttribute("data-nav-path")===path){a.classList.add("is-active");a.setAttribute("aria-current","page");}
+      });
+      var more=document.querySelector("[data-nav-more]"), sheet=document.getElementById("mobile-menu-sheet");
+      if(more && primary.indexOf(path)===-1){more.classList.add("is-active");more.setAttribute("aria-current","page");}
+      if(more&&sheet){more.addEventListener("click",function(){sheet.showModal();});
+        sheet.querySelector("[data-sheet-close]").addEventListener("click",function(){sheet.close();more.focus();});
+        sheet.addEventListener("click",function(e){if(e.target===sheet){sheet.close();more.focus();}});}
+    })();
+    </script>` : "";
   const nav = session ? `
     <nav aria-label="Menu utama">
       ${session.role === "admin"
@@ -1037,12 +1180,13 @@ function layout(title, session, content) {
 <html lang="id">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0a5430">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0A3A2A">
 <title>${esc(title)} — Kost Tracker</title>
 ${FAVICON}
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
 <style>
   :root {
     --bg: #faf6ef; --surface: #ffffff; --surface-warm: #fdfbf7;
@@ -1321,13 +1465,137 @@ ${FAVICON}
   .bulk-choice { display:flex; gap:10px; align-items:flex-start; background:var(--surface-warm); border:1px solid var(--line-soft); border-radius:11px; padding:11px 12px; margin:0; cursor:pointer; }
   .bulk-choice input { margin-top:3px; flex:none; }
   @media (max-width:640px) { .recon-form { grid-template-columns:1fr; } }
+  dialog.bulk-dialog{border:0;border-radius:20px;background:var(--surface);color:var(--ink);
+    width:min(560px,100% - 32px);max-width:100%;margin:auto;max-height:92dvh;overflow:auto;
+    overscroll-behavior:contain;overflow-wrap:anywhere;
+    padding:24px max(24px,env(safe-area-inset-right,0px)) calc(24px + env(safe-area-inset-bottom,0px)) max(24px,env(safe-area-inset-left,0px))}
+  dialog.bulk-dialog::backdrop{background:rgba(7,42,30,.55)}
+  html:has(dialog.bulk-dialog[open]){overflow:hidden}
+  .bulk-preview{background:#E7F3E9;border:1px solid #CBE3D2;border-radius:14px;padding:14px;white-space:pre-wrap}
+  @media(max-width:860px){dialog.bulk-dialog{margin:auto auto 0;width:100%;border-radius:22px 22px 0 0;
+    padding:16px max(16px,env(safe-area-inset-right,0px)) calc(16px + env(safe-area-inset-bottom,0px)) max(16px,env(safe-area-inset-left,0px))}}
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+  /* Pendopo v2 production identity */
+  :root{--bg:#F8F6F0;--surface:#FFFDF8;--surface-warm:#FFFDF8;--ink:#1C2A23;--ink-2:#33463B;
+    --muted:#4E6055;--line:#E7E0D2;--line-soft:#EFE9D8;--green:#0E4D37;--green-dark:#0A3A2A;
+    --green-ink:#0A3A2A;--terra:#D97706;--radius:16px;
+    --shadow:0 1px 2px rgba(10,58,42,.05),0 14px 34px -12px rgba(10,58,42,.16),0 4px 12px -6px rgba(10,58,42,.08);
+    --shadow-sm:0 1px 2px rgba(10,58,42,.05),0 6px 18px -8px rgba(10,58,42,.14);
+    --ring:0 0 0 3.5px rgba(217,119,6,.28)}
+  body{font-family:"Inter",system-ui,-apple-system,"Segoe UI",sans-serif}
+  h1,h2,h3,.brandname,.num,.btn{font-family:"Plus Jakarta Sans","Inter",system-ui,sans-serif}
+  input,select,textarea{font-size:16px;border-color:#D8CFBB;border-radius:12px;background:#fff}
+  input[type="checkbox"],input[type="radio"]{accent-color:#0A3A2A}
+  .card,.formbox,.item,.kostcard,.roomtile{border-radius:16px;box-shadow:var(--shadow-sm)}
+  .badge{border-radius:999px}
+  .demo-banner{display:flex;gap:14px;align-items:center;justify-content:space-between;background:#FEF3C7;
+    border:1.5px solid #F0B429;border-radius:16px;padding:14px 18px;margin:0 0 22px}
+  .demo-banner b{font-family:"Plus Jakarta Sans",sans-serif;color:#7C4A03}
+  .demo-banner p{margin:2px 0 0;color:#7C4A03;font-size:13.5px}
+  .demo-banner form{flex:none}.demo-pattern{border:1.5px dashed #C9BFA4;border-radius:14px;
+    padding:12px 16px;margin:0 0 16px;background:rgba(255,253,248,.65);font-size:13.5px}
+  .demo-pattern summary{cursor:pointer;font-weight:700;color:#0A3A2A;min-height:24px}
+  .demo-pattern code{background:#EFE9D8;border-radius:6px;padding:1px 7px}
+  .pendopo-bento{display:grid;grid-template-columns:2fr 1fr 1fr;gap:16px;margin:18px 0 24px}
+  .pendopo-bento .card{padding:24px;position:relative;overflow:hidden}
+  .pendopo-bento .card:before{content:"";position:absolute;left:0;top:16px;bottom:16px;width:4px;border-radius:4px;background:#E7E0D2}
+  .pendopo-bento .accent:before{background:#D97706}.pendopo-bento .good:before{background:#177245}
+  .pendopo-bento .warn:before{background:#B3261E}.pendopo-bento .num{font-size:34px}
+  .occupancy-ring{width:104px;height:104px;border-radius:50%;display:grid;place-items:center;margin:4px auto;
+    background:conic-gradient(#0A3A2A calc(var(--p)*1%),#E9E2D2 0)}
+  .occupancy-ring i{width:78px;height:78px;border-radius:50%;background:#FFFDF8;display:grid;place-items:center;
+    font-style:normal;font-family:"Plus Jakarta Sans",sans-serif;font-weight:800;font-size:20px}
+  .mobile-nav{display:none}@media(min-width:861px){.mobile-sheet{display:none}}
+  @media(min-width:861px){
+    body.session{display:grid;grid-template-columns:260px minmax(0,1fr);min-height:100vh}
+    body.session header{position:sticky;top:0;height:100vh;background:linear-gradient(180deg,#0A3A2A,#072A1E);border:0}
+    body.session .header-in{max-width:none;padding:26px 18px;display:flex;flex-direction:column;height:100%}
+    body.session .brand{padding:2px 8px 22px}body.session .brandmark{background:#D97706}
+    body.session header nav{display:flex;flex-direction:column;align-items:stretch;gap:6px;margin:0;flex-wrap:nowrap;overflow:auto}
+    body.session header nav a,body.session .nav-logout button{display:flex;align-items:center;min-height:48px;padding:12px 14px;
+      border-radius:12px;color:#D7E6DB;text-decoration:none;font-weight:600;text-align:left;width:100%}
+    body.session header nav a:hover,body.session .nav-logout button:hover{background:rgba(255,255,255,.08)}
+    body.session .nav-logout{margin:auto 0 0}
+    body.session main{max-width:none;width:100%;margin:0;padding:32px clamp(32px,2.5vw,40px) 80px}
+  }
+  @media(min-width:1500px){
+    .pendopo-bento{grid-template-columns:2.4fr 1fr 1fr;gap:20px}
+    .pendopo-bento .num{font-size:40px}
+    .cards{grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:16px}
+    .roomgrid{grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:16px}
+  }
+  @media(max-width:860px){
+    body.session main{padding:22px 16px calc(112px + env(safe-area-inset-bottom))}.pendopo-bento{grid-template-columns:1fr 1fr}
+    .pendopo-bento .span2{grid-column:span 2}.demo-banner{flex-direction:column;align-items:stretch}
+    .demo-banner .btn{width:100%}body.session header{position:static}
+    body.session header nav{display:none}
+    .mobile-nav{position:fixed;left:10px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom));z-index:40;
+      background:#0A3A2A;border-radius:20px;padding:6px;box-shadow:0 18px 44px rgba(7,42,30,.4);
+      display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:3px}
+    .mobile-nav a,.mobile-nav button{min-width:0;min-height:56px;padding:7px 2px;border:0;border-radius:14px;background:transparent;
+      color:#C9DCD0;text-decoration:none;font:700 11px/1.15 Inter,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;text-align:center;cursor:pointer}
+    .mobile-nav-dot{width:6px;height:6px;border-radius:50%;background:transparent}
+    .mobile-nav .is-active{color:#fff;background:rgba(217,119,6,.28)}
+    .mobile-nav .is-active .mobile-nav-dot{background:#F59E0B}
+    .mobile-nav a:focus-visible,.mobile-nav button:focus-visible,.mobile-sheet a:focus-visible,.mobile-sheet button:focus-visible{outline:3px solid #F59E0B;outline-offset:2px}
+    .mobile-sheet{position:fixed;inset:auto 0 0;z-index:60;border:0;border-radius:24px 24px 0 0;padding:20px 16px calc(18px + env(safe-area-inset-bottom));
+      width:100%;max-width:560px;max-height:calc(100dvh - 24px);overflow:auto;background:#F8F6F0;color:#0A3A2A;
+      margin:auto auto 0;box-shadow:0 -18px 50px rgba(7,42,30,.35)}
+    .mobile-sheet::backdrop{background:rgba(7,42,30,.55)}
+    .mobile-sheet-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+    .mobile-sheet-head h2{font:800 20px "Plus Jakarta Sans",sans-serif;margin:0}
+    .mobile-sheet-close{min-height:48px;padding:10px 14px;border:1px solid #C9BFA4;border-radius:12px;background:#fff;color:#0A3A2A;font-weight:700}
+    .mobile-sheet-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+    .mobile-sheet-grid a{min-height:56px;padding:12px;border:1px solid #E1D8C4;border-radius:14px;background:#fff;color:#0A3A2A;
+      text-decoration:none;font-weight:700;display:flex;align-items:center;overflow-wrap:anywhere}
+    .mobile-sheet-grid a.is-active{border-color:#D97706;background:#FEF3C7;box-shadow:inset 4px 0 #D97706}
+    .mobile-sheet-logout{margin-top:16px;padding-top:16px;border-top:1px solid #E1D8C4}
+    .mobile-sheet-logout button{width:100%;min-height:52px;border:1.5px solid #B45309;border-radius:14px;background:#fff;color:#92400E;font-weight:800}
+  }
+  @media(max-width:360px){.mobile-nav a,.mobile-nav button{font-size:10px;letter-spacing:-.02em;padding-inline:1px}}
 </style>
 ${bgStyle}
 </head>
-<body>
-${session ? `<header><div class="header-in"><div class="brand"><span class="brandmark">${BRAND_SVG}</span><span class="brandname">Kost<span class="dot">•</span>Tracker</span></div>${nav}</div></header>` : ""}
+<body${session ? ` class="session"` : ""}>
+${session ? `<header><div class="header-in"><div class="brand"><span class="brandmark">${BRAND_SVG}</span><span class="brandname">Kost<span class="dot">•</span>Tracker</span></div>${nav}</div></header>${mobileNav}` : ""}
 <main${session ? "" : ` class="auth"`}>${content}</main>
+${session && session.role === "owner" ? `<script>
+(function(){
+  var patterns={
+    "/rooms":"Pola input kamar dan penghuni: kamar A1, sewa 850000 per bulan, fasilitas kasur dan lemari. Penghuni Rani Contoh, kamar A1, jatuh tempo tanggal 28.",
+    "/tenants":"Pola input penghuni: nama Rani Contoh, kamar A1, nomor WhatsApp asli penghuni, jatuh tempo tanggal 28.",
+    "/payments":"Pola input pembayaran: penghuni Sari Contoh, kamar B1, nominal 950000, status menunggu lalu lunas sesudah mutasi cocok.",
+    "/maintenance":"Pola input perawatan: judul Keran kamar C2 bocor, prioritas tinggi, status terbuka, kamar C2.",
+    "/reconciliation":"Pola rekonsiliasi: cocokkan nominal sistem dengan mutasi bank, isi diterima dan catatan bila selisih."
+  };
+  fetch("/demo/state",{headers:{"Accept":"application/json"}}).then(function(r){return r.json()}).then(function(state){
+    var main=document.querySelector("main"); if(!main)return;
+    function demoBox(title,body,action,label){
+      var box=document.createElement("div");box.className="demo-banner";box.setAttribute("role","status");
+      var text=document.createElement("div"),b=document.createElement("b"),p=document.createElement("p");
+      b.textContent=title;p.textContent=body;text.append(b,p);
+      var form=document.createElement("form");form.method="post";form.action=action;
+      var btn=document.createElement("button");btn.className="btn";btn.type="submit";btn.textContent=label;
+      form.append(btn);box.append(text,form);return box;
+    }
+    if(state.active){
+      var banner=demoBox("Ini data contoh, bukan data kost kamu.",
+        "Lihat pola input kamar, penghuni, pembayaran, perawatan, dan inventaris. Pengingat WhatsApp mati selama mode contoh.",
+        "/demo/clear","Hapus data contoh, mulai kosong");
+      main.insertBefore(banner,main.firstChild);
+      var pattern=patterns[location.pathname];
+      if(pattern){var details=document.createElement("details");details.className="demo-pattern";
+        var summary=document.createElement("summary"),pp=document.createElement("p");
+        summary.textContent="Pola input contoh untuk ditiru";pp.textContent=pattern;
+        details.append(summary,pp);main.insertBefore(details,banner.nextSibling);}
+    }else if(state.canSeed){
+      main.insertBefore(demoBox("Belum ada data.",
+        "Muat data contoh untuk melihat pola input, atau langsung tambah data asli.",
+        "/demo/seed","Muat data contoh"),main.firstChild);
+    }
+  }).catch(function(){});
+})();
+</script>` : ""}
 </body>
 </html>`;
 }
@@ -1771,11 +2039,11 @@ async function dashboardPage(session) {
     "SELECT COUNT(DISTINCT room_id) AS c FROM tenants WHERE owner_id = ? AND active = 1 AND room_id IS NOT NULL",
     [ownerId]);
   const [collected] = await dbQuery(
-    "SELECT COALESCE(SUM(amount), 0) AS s FROM payments WHERE owner_id = ? AND period = ? AND status = 'paid'",
+    "SELECT COALESCE(SUM(received_amount), 0) AS s FROM payments WHERE owner_id = ? AND period = ?",
     [ownerId, period]);
   const [overdue] = await dbQuery(
-    "SELECT COUNT(*) AS c FROM payments WHERE owner_id = ? AND status = 'unpaid' AND due_date < ?",
-    [ownerId, today]);
+    "SELECT COUNT(*) AS c FROM payments WHERE owner_id = ? AND period = ? AND status = 'unpaid' AND due_date < ?",
+    [ownerId, period, today]);
   const occupancy = roomCount.c ? Math.round((occ.c / roomCount.c) * 100) : 0;
 
   const kosts = await dbQuery(
@@ -1783,13 +2051,13 @@ async function dashboardPage(session) {
             (SELECT COUNT(*) FROM rooms r WHERE r.kost_id = k.id) AS room_count,
             (SELECT COUNT(*) FROM rooms r WHERE r.kost_id = k.id
                AND EXISTS (SELECT 1 FROM tenants t WHERE t.room_id = r.id AND t.active = 1)) AS occupied_count,
-            (SELECT COALESCE(SUM(p.amount), 0) FROM payments p
+            (SELECT COALESCE(SUM(p.received_amount), 0) FROM payments p
                JOIN tenants t ON t.id = p.tenant_id JOIN rooms r ON r.id = t.room_id
-              WHERE r.kost_id = k.id AND p.period = ? AND p.status = 'paid') AS collected,
+              WHERE r.kost_id = k.id AND p.period = ?) AS collected,
             (SELECT COUNT(*) FROM payments p
                JOIN tenants t ON t.id = p.tenant_id JOIN rooms r ON r.id = t.room_id
-              WHERE r.kost_id = k.id AND p.status = 'unpaid' AND p.due_date < ?) AS overdue_count
-       FROM kosts k WHERE k.owner_id = ? ORDER BY k.created_at`, [period, today, ownerId]);
+              WHERE r.kost_id = k.id AND p.period = ? AND p.status = 'unpaid' AND p.due_date < ?) AS overdue_count
+       FROM kosts k WHERE k.owner_id = ? ORDER BY k.created_at`, [period, period, today, ownerId]);
 
   const kostCards = kosts.map((k) => `
     <a class="kostcard" href="/kost/${k.id}" style="border-left-color:${esc(k.color)}">
@@ -1814,8 +2082,8 @@ async function dashboardPage(session) {
        JOIN tenants t ON t.id = p.tenant_id
        LEFT JOIN rooms r ON r.id = t.room_id
        LEFT JOIN kosts k ON k.id = r.kost_id
-      WHERE p.owner_id = ? AND p.status = 'unpaid'
-      ORDER BY p.due_date ASC LIMIT 20`, [ownerId]);
+      WHERE p.owner_id = ? AND p.period = ? AND p.status = 'unpaid'
+      ORDER BY p.due_date ASC LIMIT 20`, [ownerId, period]);
   const attentionItems = attention.map((t) => {
     const b = paymentBadge(t.pay_status, t.due_date, today);
     return `
@@ -1856,12 +2124,10 @@ async function dashboardPage(session) {
       <h2>${greeting()}, ${esc(session.name)}!</h2>
       <div class="sub">${dateLine} • Ringkasan semua kost Anda — ${esc(periodLabel(period))}</div>
     </div>
-    <div class="cards">
-      <div class="card"><div class="num">${kostCount.c}</div><div class="lbl">Total Kost</div></div>
-      <div class="card"><div class="num">${roomCount.c}</div><div class="lbl">Total Kamar</div></div>
-      <div class="card"><div class="num">${occupancy}%</div><div class="lbl">Okupansi</div></div>
-      <div class="card good"><div class="num">${rp(collected.s)}</div><div class="lbl">Terkumpul Bulan Ini</div></div>
-      <div class="card ${overdue.c ? "warn" : ""}"><div class="num">${overdue.c}</div><div class="lbl">Telat Bayar</div></div>
+    <div class="pendopo-bento">
+      <div class="card accent span2"><div class="lbl">Kas diterima, tagihan ${esc(periodLabel(period))}</div><div class="num">${rp(collected.s)}</div><div class="muted">${kostCount.c} kost, ${roomCount.c} kamar</div></div>
+      <div class="card good"><div class="lbl">Okupansi kamar</div><div class="occupancy-ring" style="--p:${occupancy}"><i>${occupancy}%</i></div><div class="muted">${occ.c} dari ${roomCount.c} kamar terisi</div></div>
+      <div class="card ${overdue.c ? "warn" : ""}"><div class="lbl">Perlu tindakan</div><div class="num">${overdue.c}</div><div class="muted">tagihan telat periode ini</div></div>
     </div>
     <h2>Status Kamar — ${esc(periodLabel(period))}</h2>
     <div class="cards">
@@ -2325,9 +2591,15 @@ async function settingsPage(session, message) {
 
 function validPeriod(v) { return /^\d{4}-(0[1-9]|1[0-2])$/.test(String(v || "")); }
 function csvCell(v) {
+  if (typeof v === "number") return Number.isSafeInteger(v) ? String(v) : '""';
   let s = String(v == null ? "" : v);
-  if (/^[=+\-@]/.test(s)) s = "'" + s;
+  // Formula injection: leading whitespace/control or fullwidth triggers too.
+  if (/^(?:[\s\u0000-\u001f\u007f]*[=+@\-\uFF1D\uFF0B\uFF20\uFF0D|%])/.test(s)) s = "'" + s;
   return '"' + s.replace(/"/g, '""') + '"';
+}
+function maskWa(raw) {
+  const d = normalizeWa(raw);
+  return d.length >= 4 ? "WA \u2022\u2022\u2022" + d.slice(-4) : "WA tidak valid";
 }
 function reconciliationState(p) {
   const received = Number(p.received_amount || 0), amount = Number(p.amount || 0);
@@ -2512,6 +2784,7 @@ async function revenueCsv(req, res, session, url) {
   const args = [session.uid];
   let where = "p.owner_id=?";
   if (validPeriod(period)) { where += " AND p.period=?"; args.push(period); }
+  const demo = await demoState(session.uid);
   const rows = await dbQuery(
     `SELECT p.period, p.due_date, p.paid_at, p.amount, p.received_amount, p.status,
             p.reconciliation_note, t.name AS tenant_name, t.whatsapp AS tenant_wa,
@@ -2520,13 +2793,13 @@ async function revenueCsv(req, res, session, url) {
        LEFT JOIN rooms r ON r.id=t.room_id AND r.owner_id=p.owner_id
        LEFT JOIN kosts k ON k.id=r.kost_id AND k.owner_id=p.owner_id
       WHERE ${where} ORDER BY p.period, p.due_date, t.name`, args);
-  const lines = [["periode", "jatuh_tempo", "tanggal_bayar", "penyewa", "whatsapp_penyewa", "kost", "kamar", "tagihan", "diterima", "selisih", "status", "catatan_rekonsiliasi"].join(",")];
+  const lines = [["mode", "periode", "jatuh_tempo", "tanggal_bayar", "penyewa", "whatsapp_penyewa", "kost", "kamar", "tagihan", "diterima", "selisih", "status", "catatan_rekonsiliasi"].join(",")];
   for (const r of rows) lines.push([
-    r.period, r.due_date || "", r.paid_at || "", r.tenant_name, r.tenant_wa,
+    demo.active ? "data-contoh" : "data-asli", r.period, r.due_date || "", r.paid_at || "", r.tenant_name, r.tenant_wa,
     r.kost_name || "", r.room_name || "", Number(r.amount || 0), Number(r.received_amount || 0),
     Number(r.received_amount || 0) - Number(r.amount || 0), r.status, r.reconciliation_note || "",
   ].map(csvCell).join(","));
-  const filename = "pendapatan-kost" + (validPeriod(period) ? "-" + period : "") + ".csv";
+  const filename = (demo.active ? "data-contoh-" : "") + "pendapatan-kost" + (validPeriod(period) ? "-" + period : "") + ".csv";
   res.writeHead(200, {
     "Content-Type": "text/csv; charset=utf-8",
     "Content-Disposition": 'attachment; filename="' + filename + '"',
@@ -2657,85 +2930,184 @@ function bulkMessage(template, row) {
   return String(template || "").replace(/\{(nama|kost|kamar|periode|jumlah|tempo)\}/g,
     (_, k) => values[k]).slice(0, 900);
 }
-async function bulkEligible(ownerId) {
-  await ensurePaymentsForPeriod(ownerId, currentPeriod());
-  return dbQuery(
-    `SELECT p.id AS payment_id, p.period, p.amount, p.due_date, t.id AS tenant_id,
-            t.name AS tenant_name, t.whatsapp AS tenant_wa, r.name AS room_name,
+const BULK_STATUS_ALLOWLIST = ["unpaid"];
+async function bulkReview(ownerId, period) {
+  if (!validPeriod(period)) period = currentPeriod();
+  await ensurePaymentsForPeriod(ownerId, period);
+  const rows = await dbQuery(
+    `SELECT p.id AS payment_id, p.period, p.amount, p.received_amount, p.status, p.due_date,
+            t.id AS tenant_id, t.name AS tenant_name, t.whatsapp AS tenant_wa, r.name AS room_name,
             k.name AS kost_name, o.payment_info
        FROM payments p JOIN owners o ON o.id=p.owner_id
        JOIN tenants t ON t.id=p.tenant_id AND t.owner_id=p.owner_id AND t.active=1
        LEFT JOIN rooms r ON r.id=t.room_id AND r.owner_id=p.owner_id
        LEFT JOIN kosts k ON k.id=r.kost_id AND k.owner_id=p.owner_id
-      WHERE p.owner_id=? AND p.status='unpaid' AND o.active=1
-      ORDER BY p.due_date, t.name LIMIT 100`, [ownerId]);
+      WHERE p.owner_id=? AND p.period=? AND p.status IN (${BULK_STATUS_ALLOWLIST.map(() => "?").join(",")})
+        AND o.active=1 AND COALESCE(p.is_demo,0)=0 AND o.demo_seeded_at IS NULL
+      ORDER BY p.due_date, t.name, p.id LIMIT 100`, [ownerId, period, ...BULK_STATUS_ALLOWLIST]);
+  const eligible = [], held = [], seenWa = new Set(), seenTenant = new Set();
+  for (const row of rows) {
+    const wa = normalizeWa(row.tenant_wa);
+    let reason = "";
+    if (!Number.isSafeInteger(Number(row.amount)) || Number(row.amount) <= 0) reason = "cek nominal";
+    else if (Number(row.received_amount || 0) > 0) reason = "mutasi sebagian belum tuntas, periksa rekonsiliasi";
+    else if (!isValidWaNumber(row.tenant_wa)) reason = "nomor WhatsApp tidak valid";
+    else if (seenTenant.has(Number(row.tenant_id))) reason = "tagihan ganda penghuni sama";
+    else if (seenWa.has(wa)) reason = "nomor WhatsApp sama dengan penerima lain";
+    if (reason) held.push({ ...row, reason });
+    else { eligible.push(row); seenWa.add(wa); seenTenant.add(Number(row.tenant_id)); }
+  }
+  const version = JSON.stringify({ period,
+    eligible: eligible.map((r) => [r.payment_id, r.tenant_id, r.amount, r.received_amount, r.status, r.due_date, normalizeWa(r.tenant_wa)]),
+    held: held.map((r) => [r.payment_id, r.reason]) });
+  const token = require("crypto").createHmac("sha256", process.env.SESSION_SECRET || "kost-bulk-review")
+    .update(ownerId + ":" + version).digest("hex");
+  return { period, eligible, held, token };
 }
-async function bulkPage(session, message) {
-  const eligible = await bulkEligible(session.uid);
+async function bulkEligible(ownerId, period) { return (await bulkReview(ownerId, period)).eligible; }
+async function bulkPage(session, message, period) {
+  const demo = await demoState(session.uid);
+  const review = demo.active ? { period: validPeriod(period) ? period : currentPeriod(), eligible: [], held: [], token: "" }
+    : await bulkReview(session.uid, period);
+  period = review.period;
+  const eligible = review.eligible;
+  const idempotencyKey = require("crypto").randomUUID();
   const queue = await dbQuery(
     `SELECT q.*, t.name AS tenant_name FROM bulk_notification_queue q
        JOIN tenants t ON t.id=q.tenant_id AND t.owner_id=q.owner_id
       WHERE q.owner_id=? ORDER BY q.id DESC LIMIT 30`, [session.uid]);
   const provider = activeWaProvider();
   const checks = eligible.map((r) => `<label class="bulk-choice">
-      <input type="checkbox" name="payment_id" value="${r.payment_id}">
-      <span><strong>${esc(r.tenant_name)}</strong><br><span class="muted">${esc(r.kost_name || "Tanpa kost")} • ${esc(r.room_name || "Tanpa kamar")} • ${esc(periodLabel(r.period))} • ${rp(r.amount)} • tempo ${dateLabel(r.due_date)}</span></span>
+      <input type="checkbox" name="payment_id" value="${r.payment_id}"
+        data-name="${esc(r.tenant_name)}" data-detail="${esc((r.room_name || "Tanpa kamar") + ", " + rp(r.amount) + ", " + maskWa(r.tenant_wa))}">
+      <span><strong>${esc(r.tenant_name)}</strong><br><span class="muted">${esc(r.kost_name || "Tanpa kost")} • ${esc(r.room_name || "Tanpa kamar")} • ${esc(periodLabel(r.period))} • ${rp(r.amount)} • tempo ${dateLabel(r.due_date)} • ${esc(maskWa(r.tenant_wa))}</span></span>
     </label>`).join("");
+  const heldItems = review.held.map((r) => `<div class="bulk-choice" aria-disabled="true">
+      <span><strong>${esc(r.tenant_name)}</strong> <span class="badge duesoon">Ditahan</span><br>
+      <span class="muted">${esc(r.room_name || "Tanpa kamar")} • ${rp(r.amount)} • ${esc(maskWa(r.tenant_wa))} • ${esc(r.reason)}</span></span></div>`).join("");
   const queueItems = queue.map((q) => `<tr><td>${esc(q.tenant_name)}</td><td><span class="badge ${q.status === "sent" ? "paid" : q.status === "failed" ? "overdue" : "pending"}">${esc(q.status)}</span></td>
     <td>${esc(String(q.scheduled_at || "").replace("T", " ").slice(0, 19))}</td><td>${esc(q.provider || "-")}</td>
     <td>${esc(q.error || "-")}</td></tr>`).join("");
   return layout("Notifikasi WhatsApp Massal", session, `
     <h2>Notifikasi WhatsApp Massal</h2>
-    <p class="muted">Hanya penyewa aktif dengan tagihan belum lunas. Maksimal ${BULK_MAX_PER_BATCH} per batch, antrean berjarak ${BULK_SPACING_SECONDS} detik, dan tagihan yang sama tidak diantrekan ulang dalam 24 jam. Tidak ada yang terkirim sebelum Anda memilih penerima dan menyetujui antrean.</p>
+    ${demo.active ? `<div class="error">Pengingat WhatsApp mati di mode contoh. Hapus data contoh dulu untuk memakai pengingat asli.</div>` : ""}
+    <p class="muted">Periode ${esc(periodLabel(period))} saja. Hanya penyewa aktif berstatus belum lunas, tanpa mutasi sebagian yang belum tuntas, satu pesan per penghuni dan per nomor. Maksimal ${BULK_MAX_PER_BATCH} per batch, antrean berjarak ${BULK_SPACING_SECONDS} detik, tagihan sama tidak diantrekan ulang dalam 24 jam.</p>
     ${message ? `<div class="okbox">${esc(message)}</div>` : ""}
     <div class="${provider ? "okbox" : "error"}">Gateway: <b>${provider ? "aktif via " + esc(provider) : "dry-run, pesan hanya dicatat dan tidak terkirim"}</b>.</div>
-    <div class="formbox"><form method="post" action="/bulk-notifications">
-      <label>Pilih penerima (${eligible.length} tagihan belum lunas)</label>
-      <div class="bulk-list">${checks || emptyState("Tidak ada tagihan belum lunas untuk diingatkan.")}</div>
+    <form method="get" action="/bulk-notifications" class="filterbar">
+      <input name="period" type="month" value="${esc(period)}" aria-label="Periode notifikasi massal">
+      <button class="btn secondary" type="submit">Lihat Periode</button>
+    </form>
+    <div class="formbox"><form method="post" action="/bulk-notifications" id="bulk-form">
+      <input type="hidden" name="period" value="${esc(period)}">
+      <input type="hidden" name="review_token" value="${esc(review.token)}">
+      <input type="hidden" name="idempotency_key" value="${esc(idempotencyKey)}">
+      <label>Pilih penerima (${eligible.length} memenuhi syarat, ${review.held.length} ditahan)</label>
+      <div class="bulk-list">${checks || emptyState("Tidak ada tagihan memenuhi syarat pada periode ini.")}</div>
+      ${heldItems ? `<label>Ditahan untuk diperiksa</label><div class="bulk-list">${heldItems}</div>` : ""}
       <label for="bulk-template">Template pesan</label>
       <textarea id="bulk-template" name="template" rows="6" maxlength="900" required>Halo {nama}, ini pengingat pembayaran {kost} kamar {kamar} periode {periode} sebesar {jumlah}. Jatuh tempo {tempo}. Terima kasih.</textarea>
       <p class="muted">Placeholder: {nama}, {kost}, {kamar}, {periode}, {jumlah}, {tempo}.</p>
-      <label class="bulk-choice"><input type="checkbox" name="confirm" value="1" required>
-        <span>Saya sudah memeriksa penerima dan isi pesan. Masukkan ke antrean pengiriman.</span></label>
-      <p><button class="btn" type="submit" ${eligible.length ? "" : "disabled"}>Setujui dan Antrekan</button></p>
+      <p><button class="btn" type="button" id="bulk-open" ${eligible.length && !demo.active ? "" : "disabled"}>${demo.active ? "Pengingat WhatsApp mati di mode contoh" : "Tinjau Penerima dan Pesan"}</button></p>
+      <dialog class="bulk-dialog" id="bulk-dialog" aria-labelledby="bulk-dialog-title">
+        <h2 id="bulk-dialog-title">Tinjau sebelum antre</h2>
+        <p class="muted" id="bulk-count"></p>
+        <ul id="bulk-recipients"></ul>
+        <h3>Pratinjau template</h3>
+        <div class="bulk-preview" id="bulk-preview"></div>
+        <label class="bulk-choice"><input type="checkbox" name="confirm" value="1" id="bulk-confirm">
+          <span id="bulk-confirm-label">Saya sudah memeriksa penerima dan isi pesan. Masukkan ke antrean pengiriman.</span></label>
+        <p style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn secondary" type="button" id="bulk-cancel">Batal</button>
+          <button class="btn" type="submit" id="bulk-send" disabled>Setujui dan Antrekan</button></p>
+      </dialog>
     </form></div>
+    <script>
+    (function(){
+      var form=document.getElementById("bulk-form"),dialog=document.getElementById("bulk-dialog"),
+        open=document.getElementById("bulk-open"),cancel=document.getElementById("bulk-cancel"),
+        confirm=document.getElementById("bulk-confirm"),send=document.getElementById("bulk-send"),
+        template=document.getElementById("bulk-template");
+      if(!form||!dialog||!open)return;
+      function selected(){return Array.from(form.querySelectorAll('input[name="payment_id"]:checked'));}
+      function invalidate(){confirm.checked=false;send.disabled=true;}
+      form.addEventListener("change",function(e){if(e.target!==confirm)invalidate();});
+      template.addEventListener("input",invalidate);
+      open.addEventListener("click",function(){
+        var list=selected();
+        document.getElementById("bulk-count").textContent=list.length+" penerima dipilih untuk periode ${esc(periodLabel(period))}. Tidak ada penerima lain.";
+        var ul=document.getElementById("bulk-recipients");ul.replaceChildren();
+        list.forEach(function(box){var li=document.createElement("li");
+          li.textContent=box.dataset.name+" ("+box.dataset.detail+")";ul.append(li);});
+        document.getElementById("bulk-preview").textContent=template.value;
+        document.getElementById("bulk-confirm-label").textContent=
+          "Saya sudah memeriksa "+list.length+" penerima dan isi pesan. Masukkan ke antrean pengiriman.";
+        invalidate();dialog.showModal();dialog.scrollTop=0;
+      });
+      cancel.addEventListener("click",function(){dialog.close();});
+      dialog.addEventListener("close",function(){invalidate();open.focus({preventScroll:true});});
+      confirm.addEventListener("change",function(){
+        send.disabled=!(confirm.checked&&selected().length&&template.value.trim().length>=20);});
+      form.addEventListener("submit",function(){send.disabled=true;});
+    })();
+    </script>
     <h2>Antrean dan Riwayat Terakhir</h2>
     ${queueItems ? `<div class="gridwrap"><table class="grid"><thead><tr><th>Penyewa</th><th>Status</th><th>Jadwal</th><th>Gateway</th><th>Catatan</th></tr></thead><tbody>${queueItems}</tbody></table></div>` : emptyState("Belum ada antrean notifikasi massal.")}`);
 }
 async function handleBulkQueue(req, res, session) {
   const form = await readBody(req);
+  if ((await demoState(session.uid)).active) {
+    res.writeHead(409, {"Content-Type":"text/plain; charset=utf-8"});
+    return res.end("Pengingat WhatsApp ditolak selama mode data contoh.");
+  }
+  const period = validPeriod(form.get("period")) ? form.get("period") : currentPeriod();
   if (form.get("confirm") !== "1") {
-    return sendHtml(res, 400, await bulkPage(session, "Persetujuan wajib dicentang. Tidak ada pesan diantrekan."));
+    return sendHtml(res, 400, await bulkPage(session, "Persetujuan wajib dicentang. Tidak ada pesan diantrekan.", period));
   }
   const ids = [...new Set(form.getAll("payment_id").map((v) => parseInt(v, 10)).filter(Number.isInteger))];
   if (!ids.length || ids.length > BULK_MAX_PER_BATCH) {
     return sendHtml(res, 400, await bulkPage(session,
-      "Pilih 1 sampai " + BULK_MAX_PER_BATCH + " penerima. Tidak ada pesan diantrekan."));
+      "Pilih 1 sampai " + BULK_MAX_PER_BATCH + " penerima. Tidak ada pesan diantrekan.", period));
   }
   const template = (form.get("template") || "").trim().slice(0, 900);
-  if (template.length < 20) return sendHtml(res, 400, await bulkPage(session, "Template terlalu pendek."));
-  const eligible = await bulkEligible(session.uid);
-  const byId = new Map(eligible.map((r) => [Number(r.payment_id), r]));
+  if (template.length < 20) return sendHtml(res, 400, await bulkPage(session, "Template terlalu pendek.", period));
+  const idempotencyKey = String(form.get("idempotency_key") || "").trim().slice(0, 80);
+  if (!/^[A-Za-z0-9-]{8,80}$/.test(idempotencyKey)) {
+    return sendHtml(res, 400, await bulkPage(session, "Kunci antrean tidak valid. Muat ulang halaman.", period));
+  }
+  const review = await bulkReview(session.uid, period);
+  if (!form.get("review_token") || form.get("review_token") !== review.token) {
+    return sendHtml(res, 409, await bulkPage(session,
+      "Data berubah sejak ditinjau. Periksa kembali daftar penerima dan pesan. Tidak ada pesan diantrekan.", period));
+  }
+  const byId = new Map(review.eligible.map((r) => [Number(r.payment_id), r]));
   let queued = 0, skipped = 0;
+  const seenWa = new Set(), seenTenant = new Set();
   for (const id of ids) {
     const row = byId.get(id);
-    if (!row || !isValidWaNumber(row.tenant_wa)) { skipped++; continue; }
+    if (!row || seenTenant.has(Number(row.tenant_id)) || seenWa.has(normalizeWa(row.tenant_wa))) { skipped++; continue; }
+    seenTenant.add(Number(row.tenant_id)); seenWa.add(normalizeWa(row.tenant_wa));
     const recent = await dbQuery(
       `SELECT id FROM bulk_notification_queue WHERE owner_id=? AND payment_id=?
-        AND status IN ('queued','sending','sent','dry_run')
-        AND created_at >= datetime('now','-24 hours') LIMIT 1`, [session.uid, id]);
+        AND (idempotency_key=? OR (status IN ('queued','sending','sent','dry_run')
+        AND created_at >= datetime('now','-24 hours'))) LIMIT 1`, [session.uid, id, idempotencyKey]);
     if (recent.length) { skipped++; continue; }
     const scheduled = new Date(Date.now() + queued * BULK_SPACING_SECONDS * 1000).toISOString();
-    await dbExecute(
-      `INSERT INTO bulk_notification_queue
-         (owner_id, payment_id, tenant_id, target, message, status, scheduled_at)
-       VALUES (?, ?, ?, ?, ?, 'queued', ?)`,
-      [session.uid, id, row.tenant_id, normalizeWa(row.tenant_wa), bulkMessage(template, row), scheduled]);
-    queued++;
+    try {
+      await dbExecute(
+        `INSERT INTO bulk_notification_queue
+           (owner_id, payment_id, tenant_id, target, message, status, scheduled_at, idempotency_key)
+         VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)`,
+        [session.uid, id, row.tenant_id, normalizeWa(row.tenant_wa), bulkMessage(template, row), scheduled, idempotencyKey]);
+      queued++;
+    } catch (err) {
+      if (/unique|constraint/i.test(String(err.message || err))) skipped++;
+      else throw err;
+    }
   }
   processBulkNotificationQueue().catch((err) => console.error("[bulk] process failed:", err.message));
   return sendHtml(res, 200, await bulkPage(session,
-    queued + " pesan masuk antrean. " + skipped + " dilewati karena tidak memenuhi syarat atau sudah diantrekan dalam 24 jam."));
+    queued + " pesan masuk antrean. " + skipped + " dilewati karena tidak memenuhi syarat, duplikat, atau sudah diantrekan.", period));
 }
 let bulkProcessing = false;
 async function processBulkNotificationQueue(limit = 5) {
@@ -2744,11 +3116,11 @@ async function processBulkNotificationQueue(limit = 5) {
   let processed = 0;
   try {
     const rows = await dbQuery(
-      `SELECT q.* FROM bulk_notification_queue q
+      `SELECT q.*, t.whatsapp AS current_wa FROM bulk_notification_queue q
          JOIN owners o ON o.id=q.owner_id AND o.active=1
          JOIN payments p ON p.id=q.payment_id AND p.owner_id=q.owner_id AND p.status='unpaid'
          JOIN tenants t ON t.id=q.tenant_id AND t.owner_id=q.owner_id AND t.active=1
-        WHERE q.status='queued' AND q.scheduled_at<=? ORDER BY q.scheduled_at, q.id LIMIT ?`,
+        WHERE q.status='queued' AND COALESCE(p.received_amount,0)=0 AND COALESCE(p.is_demo,0)=0 AND o.demo_seeded_at IS NULL AND q.scheduled_at<=? ORDER BY q.scheduled_at, q.id LIMIT ?`,
       [new Date().toISOString(), limit]);
     for (const q of rows) {
       const claim = await dbExecute(
@@ -2756,7 +3128,7 @@ async function processBulkNotificationQueue(limit = 5) {
       if (!claim.affected) continue;
       const provider = activeWaProvider();
       let status = "dry_run", error = "";
-      if (!isValidWaNumber(q.target)) { status = "skipped"; error = "Nomor WhatsApp tidak valid"; }
+      if (!isValidWaNumber(q.target) || normalizeWa(q.current_wa) !== normalizeWa(q.target)) { status = "skipped"; error = "Nomor WhatsApp berubah atau tidak valid"; }
       else if (provider) {
         try { await sendWhatsApp(provider, q.target, q.message); status = "sent"; }
         catch (err) { status = "failed"; error = String(err.message || err).slice(0, 240); }
@@ -2774,11 +3146,11 @@ async function processBulkNotificationQueue(limit = 5) {
 async function adminPage(session, message, filter = {}) {
   const owners = await dbQuery(
     `SELECT o.id, o.name, o.whatsapp, o.created_at, o.reminder_offset_days, o.active,
-            (SELECT COUNT(*) FROM kosts k WHERE k.owner_id = o.id) AS kost_count,
-            (SELECT COUNT(*) FROM rooms r WHERE r.owner_id = o.id) AS room_count,
+            (SELECT COUNT(*) FROM kosts k WHERE k.owner_id = o.id AND COALESCE(k.is_demo,0)=0) AS kost_count,
+            (SELECT COUNT(*) FROM rooms r WHERE r.owner_id = o.id AND COALESCE(r.is_demo,0)=0) AS room_count,
             (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id AND t.active = 1) AS tenant_count,
-            (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id) AS tenant_total,
-            (SELECT COUNT(*) FROM payments p WHERE p.owner_id = o.id) AS payment_count,
+            (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id AND COALESCE(t.is_demo,0)=0) AS tenant_total,
+            (SELECT COUNT(*) FROM payments p WHERE p.owner_id = o.id AND COALESCE(p.is_demo,0)=0) AS payment_count,
             (SELECT COUNT(*) FROM notifications_log n WHERE n.owner_id = o.id) AS notif_count
        FROM owners o ORDER BY o.created_at`);
   const pendingReq = await dbQuery(
@@ -2912,6 +3284,8 @@ async function handleLogin(req, res) {
   }
   if (owner && verifyPassword(password, owner.password_hash)) {
     resetLoginGuard(whatsapp);
+    const state = await demoState(owner.id);
+    if (state.canSeed && !state.clearedAt) await seedDemoTemplate(owner.id);
     const cookie = signSession({ uid: owner.id, role: "owner", name: owner.name, exp: Date.now() + SESSION_TTL_MS });
     res.writeHead(302, { Location: "/", "Set-Cookie": sessionCookie(cookie) });
     return res.end();
@@ -3076,8 +3450,9 @@ async function handleCreateOwner(req, res, session) {
     if (existing.length) {
       message = "Nomor WhatsApp sudah terdaftar.";
     } else {
-      await dbExecute("INSERT INTO owners (name, whatsapp, password_hash) VALUES (?, ?, ?)",
+      const ins = await dbExecute("INSERT INTO owners (name, whatsapp, password_hash) VALUES (?, ?, ?)",
         [name, whatsapp, hashPassword(password)]);
+      await seedDemoTemplate(Number(ins.lastId));
       message = "Akun pemilik " + name + " berhasil dibuat.";
     }
   }
@@ -3115,10 +3490,10 @@ async function handleDeleteOwner(req, res, session) {
   } else if (Number.isInteger(ownerId) && ownerId > 0) {
     const rows = await dbQuery(
       `SELECT o.name,
-              (SELECT COUNT(*) FROM kosts k WHERE k.owner_id = o.id) AS kost_count,
-              (SELECT COUNT(*) FROM rooms r WHERE r.owner_id = o.id) AS room_count,
-              (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id) AS tenant_count,
-              (SELECT COUNT(*) FROM payments p WHERE p.owner_id = o.id) AS payment_count,
+              (SELECT COUNT(*) FROM kosts k WHERE k.owner_id = o.id AND COALESCE(k.is_demo,0)=0) AS kost_count,
+              (SELECT COUNT(*) FROM rooms r WHERE r.owner_id = o.id AND COALESCE(r.is_demo,0)=0) AS room_count,
+              (SELECT COUNT(*) FROM tenants t WHERE t.owner_id = o.id AND COALESCE(t.is_demo,0)=0) AS tenant_count,
+              (SELECT COUNT(*) FROM payments p WHERE p.owner_id = o.id AND COALESCE(p.is_demo,0)=0) AS payment_count,
               (SELECT COUNT(*) FROM notifications_log n WHERE n.owner_id = o.id) AS notif_count
          FROM owners o WHERE o.id = ?`, [ownerId]);
     if (rows.length) {
@@ -3132,6 +3507,8 @@ async function handleDeleteOwner(req, res, session) {
       } else {
         // Empty account: remove its access-request rows first (they point
         // at the owner), then the owner row itself.
+        await clearDemoTemplate(ownerId);
+        await dbExecute("DELETE FROM demo_audit WHERE owner_id = ?", [ownerId]);
         await dbExecute("DELETE FROM access_requests WHERE owner_id = ?", [ownerId]);
         await dbExecute("DELETE FROM owners WHERE id = ?", [ownerId]);
         message = "Akun kosong " + o.name + " dan permintaan akses terkait telah dihapus permanen.";
@@ -3263,6 +3640,7 @@ async function handleApproveRequest(req, res) {
     "INSERT INTO owners (name, whatsapp, password_hash) VALUES (?, ?, ?)",
     [r.name, r.whatsapp, hashPassword(password)]);
   const ownerId = Number(ins.lastId);
+  await seedDemoTemplate(ownerId);
   await dbExecute(
     "UPDATE access_requests SET status = 'approved', decided_at = datetime('now'), owner_id = ? WHERE id = ?",
     [ownerId, r.id]);
@@ -3375,7 +3753,7 @@ async function publicRooms(){
     EXISTS(SELECT 1 FROM tenants t WHERE t.room_id=r.id AND t.owner_id=r.owner_id AND t.active=1) AS occupied,
     EXISTS(SELECT 1 FROM bookings b WHERE b.room_id=r.id AND b.owner_id=r.owner_id AND b.status IN ('pending_payment','dp_verified','contract_accepted','confirmed') AND (b.status<>'pending_payment' OR b.expires_at>=datetime('now'))) AS held
     FROM rooms r JOIN kosts k ON k.id=r.kost_id JOIN owners o ON o.id=r.owner_id
-    WHERE r.public_enabled=1 AND k.public_enabled=1 AND o.active=1 ORDER BY k.city,k.name,r.price,r.name`);
+    WHERE r.public_enabled=1 AND COALESCE(r.is_demo,0)=0 AND k.public_enabled=1 AND COALESCE(k.is_demo,0)=0 AND o.active=1 ORDER BY k.city,k.name,r.price,r.name`);
 }
 function roomPhotoHtml(r){const src=r.has_photo?"/listing/photo/"+r.id:safePhotoUrl(r.photo_url);return src?`<img src="${esc(src)}" alt="Foto ${esc(r.name)}" loading="lazy" style="width:100%;height:210px;object-fit:cover;border-radius:14px">`:`<div style="height:150px;border-radius:14px;background:#e8f3ec;display:grid;place-items:center;color:#0a6837;font-weight:700">Foto menyusul</div>`;}
 async function publicRoomsPage(url){
@@ -3470,7 +3848,7 @@ async function handleBookingAction(req,res,token,action){
 }
 async function serveRoomPhoto(res,id){
   const rows=await dbQuery(`SELECT r.photo_mime,r.photo_data FROM rooms r JOIN kosts k ON k.id=r.kost_id
-    WHERE r.id=? AND r.public_enabled=1 AND k.public_enabled=1 AND r.photo_data<>''`,[id]);
+    WHERE r.id=? AND r.public_enabled=1 AND COALESCE(r.is_demo,0)=0 AND k.public_enabled=1 AND COALESCE(k.is_demo,0)=0 AND r.photo_data<>''`,[id]);
   if(!rows.length)return sendHtml(res,404,publicShell("Foto tidak ditemukan","<h2>Foto tidak ditemukan</h2>"));
   const data=Buffer.from(rows[0].photo_data,"base64");
   res.writeHead(200,{"Content-Type":rows[0].photo_mime,"Content-Length":data.length,"Cache-Control":"public, max-age=3600"});return res.end(data);
@@ -3702,6 +4080,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     // Owner routes
+    if (path === "/demo/state" && method === "GET") return await handleDemoState(req, res, session);
+    if (path === "/demo/clear" && method === "POST") return await handleDemoClear(req, res, session);
+    if (path === "/demo/seed" && method === "POST") return await handleDemoSeed(req, res, session);
     if (path === "/" && method === "GET") return sendHtml(res, 200, await dashboardPage(session));
     const kostMatch = path.match(/^\/kost\/(\d+)$/);
     if (kostMatch && method === "GET") {
@@ -3730,7 +4111,7 @@ const server = http.createServer(async (req, res) => {
     if (path === "/maintenance" && method === "GET") return sendHtml(res, 200, await maintenancePage(session, {status:url.searchParams.get("status")||"active"}));
     if (path === "/maintenance" && method === "POST") return await handleCreateMaintenance(req, res, session);
     if (path === "/maintenance/update" && method === "POST") return await handleUpdateMaintenance(req, res, session);
-    if (path === "/bulk-notifications" && method === "GET") return sendHtml(res, 200, await bulkPage(session));
+    if (path === "/bulk-notifications" && method === "GET") return sendHtml(res, 200, await bulkPage(session, null, url.searchParams.get("period")));
     if (path === "/bulk-notifications" && method === "POST") return await handleBulkQueue(req, res, session);
     if (path === "/listing" && method === "GET") return sendHtml(res, 200, await listingPage(session, url.searchParams.get("msg")||""));
     if (path === "/listing/kost" && method === "POST") return await handleListingKost(req,res,session);
@@ -3766,7 +4147,7 @@ function listenWithRetry(attemptsLeft) {
     }
   });
   server.listen(PORT, "0.0.0.0", () => {
-    console.log("Kost Tracker v3.6.0 listening on port " + PORT);
+    console.log("Kost Tracker v3.7.3 listening on port " + PORT);
   });
 }
 
@@ -3798,6 +4179,6 @@ module.exports = {
   activeWaProvider, sendReceiptForPayment, buildTenantMessage,
   buildReceiptMessage, receiptNumber, parseTenantOffsets, isValidWaNumber,
   clientIp, accessRateLimited, accessHits, loginGuards, loginLockedMinutes,
-  flushAdminAlertSummary, processBulkNotificationQueue,
+  flushAdminAlertSummary, processBulkNotificationQueue, bulkReview, csvCell, maskWa, demoState, seedDemoTemplate, clearDemoTemplate,
   server,
 };

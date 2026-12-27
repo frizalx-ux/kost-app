@@ -41,7 +41,7 @@ x=await post(loc+"/accept-contract",{accepted_name:"Calon Penyewa",agree:1});che
 const booking=one("SELECT * FROM bookings");
 x=await post("/listing/booking-action",{booking_id:booking.id,action:"confirm"},ownerA);
 check("confirm creates tenant",x.status===302&&one("SELECT status FROM bookings").status==="confirmed"&&one("SELECT name FROM tenants WHERE room_id=?",r).name==="Calon Penyewa");
-x=await post(loc+"/maintenance",{title:"AC kurang dingin",description:"Perlu cek",priority:"high"});check("tenant maintenance report",x.status===302&&one("SELECT title FROM maintenance_requests").title==="AC kurang dingin");
+x=await post(loc+"/maintenance",{title:"AC kurang dingin",description:"Perlu cek",priority:"high"});check("tenant maintenance report",x.status===302&&one("SELECT title FROM maintenance_requests WHERE title=?","AC kurang dingin").title==="AC kurang dingin");
 resp=await fetch(base+"/webhooks/payment-gateway",{method:"POST",body:"{}"});check("gateway disabled without credentials",resp.status===501);
 await app.ensurePaymentsForPeriod(a,new Date().toISOString().slice(0,7));
 const pay=one("SELECT * FROM payments WHERE tenant_id=(SELECT id FROM tenants WHERE room_id=?)",r);

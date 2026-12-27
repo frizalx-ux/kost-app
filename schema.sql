@@ -182,3 +182,15 @@ CREATE TABLE IF NOT EXISTS contracts(
     accepted_at TEXT, accepted_ip_hash TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- v3.7 Pendopo demo template. Server migration adds owners.demo_seeded_at,
+-- owners.demo_cleared_at, and is_demo INTEGER NOT NULL DEFAULT 0 on kosts,
+-- rooms, tenants, payments, maintenance_requests. Demo rows are owner-scoped,
+-- public listing excludes them, WhatsApp endpoints reject demo mode.
+CREATE TABLE IF NOT EXISTS demo_audit(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES owners(id),
+    action TEXT NOT NULL,
+    rows_deleted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
