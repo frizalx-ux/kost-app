@@ -1553,6 +1553,39 @@ ${FAVICON}
     .mobile-sheet-logout button{width:100%;min-height:52px;border:1.5px solid #B45309;border-radius:14px;background:#fff;color:#92400E;font-weight:800}
   }
   @media(max-width:360px){.mobile-nav a,.mobile-nav button{font-size:10px;letter-spacing:-.02em;padding-inline:1px}}
+  /* Landing one-screen desktop (fx, 2026-12-31): halaman muka tidak boleh
+     scroll di desktop. Hero jadi satu baris, kartu lebih lebar, dan panel
+     Cara Kerja membagi contoh pengingat dan kwitansi ke dua kolom sejajar
+     supaya tinggi kartu muat satu layar. Isi dan link tidak ada yang
+     dihilangkan, mobile tidak berubah. */
+  @media(min-width:821px){
+    main.auth:has(.authcard.wide.landing){padding:16px}
+    .authcard.wide.landing{max-width:1120px;padding:20px 28px 22px}
+    .landing .authhero{display:flex;align-items:center;justify-content:center;gap:12px;margin-bottom:12px!important}
+    .landing .authhero .brandmark{width:42px;height:42px;border-radius:13px}
+    .landing .authhero .brandmark svg{width:23px;height:23px}
+    .landing .authhero h2{margin:0;font-size:23px}
+    .landing .landing-grid{grid-template-columns:.95fr 1.25fr;gap:24px;margin-top:0;align-items:start}
+    .landing .landing-h{font-size:22px;margin-bottom:6px}
+    .landing .benefits{margin:10px 0 2px}
+    .landing .benefits li{padding:5px 0 5px 30px;font-size:14px;line-height:1.45}
+    .landing .benefits li::before{top:6px}
+    .landing .cta-row{margin-top:16px}
+    .landing .privacy-note{margin-top:12px}
+    .landing .howto{display:grid;grid-template-columns:1fr 1fr;column-gap:16px;align-content:start;padding:16px 18px}
+    .landing .howto h3{grid-column:1/-1;margin-bottom:6px}
+    .landing .howto .steps{grid-column:1/-1;margin-bottom:2px;font-size:13px;line-height:1.45}
+    .landing .howto .steps li{margin:4px 0}
+    .landing .howto>:nth-child(3){grid-column:1;grid-row:3}
+    .landing .howto>:nth-child(4){grid-column:1;grid-row:4}
+    .landing .howto>:nth-child(5){grid-column:2;grid-row:3}
+    .landing .howto>:nth-child(6){grid-column:2;grid-row:4}
+    .landing .mocklabel{margin:10px 0 6px}
+    .landing .mockchat{padding:10px}
+    .landing .mockbubble{font-size:12px;line-height:1.5;padding:9px 11px}
+    .landing .mockreceipt{padding:12px 14px;font-size:12.5px}
+    .landing .mockreceipt .rrow{padding:2.5px 0}
+  }
 </style>
 ${bgStyle}
 </head>
